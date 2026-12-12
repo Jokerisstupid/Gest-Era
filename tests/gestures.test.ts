@@ -541,3 +541,100 @@ describe('distant hands and incomplete 3D observations',()=>{
     assert.equal(isolatedTipJump(before,trackingSample(move,160)),false);
   });
 });
+
+import { LatestFrame } from '../src/engine/latest-frame';
+import { stabilizePointer, distantContact } from '../src/engine/gestures/precision';
+import { airControlAllowed } from '../src/features/gestureUI';
+import { palmOf } from '../src/engine/gestures/presenter';
+import { centerReach } from '../src/engine/gestures/reach';
+
+describe('classroom and laptop interaction regressions',()=>{
+  it('allows only pause/resume in camera controls, leaving notebook controls accessible',()=>{
+    assert.equal(airControlAllowed(true,false),false);
+    assert.equal(airControlAllowed(true,true),true);
+    assert.equal(airControlAllowed(false,false),true);
+  });
+  it('runs one inference at a time with the latest waiting frame and cancels on stop',async()=>{
+    let resolve!:()=>void;
+    const seen:number[]=[];
+    const queue=new LatestFrame(t=>new Promise<void>(done=>{seen.push(t);resolve=done;}),()=>100);
+    for(const time of [0,33,66,99])queue.push(time);
+    assert.deepEqual(seen,[0]);
+    resolve();await Promise.resolve();
+    assert.deepEqual(seen,[0,99]);
+    queue.push(100);queue.stop();resolve();await Promise.resolve();
+    assert.deepEqual(seen,[0,99]);
+  });
+  it('centers off-axis hands while retaining both edges on small sheets',()=>{
+    for(const rest of [.3,.52,.72]){
+      const positions=Array.from({length:101},(_,i)=>paperAxis(centerReach(i/100,rest,.43,.68),.43,.68));
+      assert.ok(Math.abs(positions[Math.round(100*rest)]-.555)<.001);
+      assert.ok(positions.every((v,i)=>!i||v>positions[i-1]));
+      assert.ok(positions[0]===0 && Math.abs(positions[100]-1)<1e-6);
+    }
+  });
+  it('tracks a 24 pixel palm at full HD and rejects a sub-resolution detection',()=>{
+    const h=syntheticHand();
+    h.landmarks=h.landmarks.map(p=>({...p,x:.4+p.x*.062,y:.35+p.y*.062}));
+    h.sourceWidth=1920;
+    assert.ok(palmOf(h,1,0));
+    assert.ok(presenterRegion(h)!.size<.2);
+    h.sourceWidth=960;
+    assert.equal(palmOf(h,1,0),undefined);
+  });
+  it('predicts a fast sweep across a frame loss without accepting an opposing jump',()=>{
+    for(const sign of [1,-1]){
+      const owner=new PresenterHands();
+      owner.pair('draw',syntheticHand(),1,0);
+      assert.ok(owner.follow([syntheticHand('open',undefined,.10)],1,70).draw);
+      owner.follow([],1,140);
+      const next=syntheticHand('open',undefined,.10+sign*.226);
+      assert.equal(owner.follow([next],1,210).draw,sign===1?next:undefined);
+    }
+  });
+  it('ignores single-page sweeps and accepts immediate reversal at either boundary',()=>{
+    for(const index of [0,1])for(const count of [1,2]){
+      if(index>=count)continue;
+      const sign=index===0?1:-1;
+      let state=initialEngineState();
+      const turns:number[]=[];
+      for(const [i,x] of [0,-.05,-.1,-.15,-.12,-.08,-.03,.02,.08].entries()){
+        const result=step({t:i*80,pairedRoles:true,hands:[syntheticHand('open',undefined,sign*x)]},
+          state,{...settings,mirror:false},{shortcuts:{locked:false,waitingForPalm:false,editing:false,thumbPages:true,pages:{index,count}}});
+        state=result.state;
+        for(const event of result.events)if(event.type==='page')turns.push(event.direction);
+      }
+      assert.deepEqual(turns,count===1?[]:[sign]);
+    }
+  });
+  it('requires depth and tip proximity for marginal distant contact',()=>{
+    const hand=syntheticHand('pinch',.02);
+    assert.equal(distantContact(hand,1,.04,.37),false);
+    hand.worldLandmarks=hand.landmarks;
+    assert.equal(distantContact(hand,1,.04,.37),true);
+    hand.landmarks[4].x+=.05;
+    assert.equal(distantContact(hand,1,.04,.37),false);
+  });
+  it('attenuates alternating distant jitter but follows deliberate movement at 12 to 30 fps',()=>{
+    for(const fps of [12,15,30]){
+      const dt=1000/fps;
+      let s=stabilizePointer(500,300,0,undefined,undefined,'balanced',.035,200);
+      for(let i=1;i<=30;i++){
+        s=stabilizePointer(500+(i%2?6:-6),300,i*dt,s.fx,s.fy,'balanced',.035,200);
+        if(i>4)assert.ok(Math.abs(s.fx.value-500)<2.5);
+      }
+      s=stabilizePointer(575,375,31*dt,s.fx,s.fy,'balanced',.035,200);
+      assert.ok(Math.hypot(575-s.fx.value,375-s.fy.value)<9);
+    }
+  });
+});
+
+import { ReachAdjustment } from '../src/engine/gestures/reach';
+it('adapts to a sustained distance change only at rest, never mid-stroke or during a sweep',()=>{
+  const adjustment=new ReachAdjustment();
+  const far={x:.4,y:.4,size:.04},near={x:.45,y:.42,size:.10};
+  for(let i=0;i<14;i++)assert.equal(adjustment.observe(far,near,.56,i*70,false),undefined);
+  for(let i=0;i<14;i++)assert.equal(adjustment.observe(far,{...near,x:.1+i*.04},.56,1000+i*70,true),undefined);
+  for(let i=0;i<10;i++)assert.equal(adjustment.observe(far,near,.56,2000+i*70,true),undefined);
+  assert.equal(adjustment.observe(far,near,.56,2700,true),near);
+});

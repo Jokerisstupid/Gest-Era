@@ -7,7 +7,10 @@ export function presenterRegion(hand:Hand, previous?:CameraRegion,lead={x:0,y:0}
   const span=Math.max(right-left,bottom-top);
   if(previous && span>previous.size*.20 && left+Math.min(0,lead.x)>=previous.x+.12*previous.size && right+Math.max(0,lead.x)<=previous.x+.88*previous.size &&
     top+Math.min(0,lead.y)>=previous.y+.12*previous.size && bottom+Math.max(0,lead.y)<=previous.y+.88*previous.size)return previous;
-  const size=Math.min(1,Math.max(.22,span*2.25+2*Math.max(Math.abs(lead.x),Math.abs(lead.y))));
+  // A distant presenter in a high-resolution source can use a tighter
+  // crop. Keep enough pixels around the fingers on low-resolution feeds.
+  const minimum=Math.max(.16,Math.min(.22,212/(hand.sourceWidth||960)));
+  const size=Math.min(1,Math.max(minimum,span*2.25+2*Math.max(Math.abs(lead.x),Math.abs(lead.y))));
   if(size>=.98)return;
   const origin=(mid:number)=>Math.min(1-size,Math.max(0,mid-size/2));
   return {x:origin((left+right)/2+lead.x),y:origin((top+bottom)/2+lead.y),size};

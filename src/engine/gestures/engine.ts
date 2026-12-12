@@ -2,7 +2,8 @@ import { palmPose } from './hand-shortcuts';
 import { observePinch } from './pinch';
 import { clamp, cursorAnchor, extractFeatures } from './features';
 import {holdStep,pageSwipeStep,shortcutPose} from './shortcut-hold';
-import { paperAxis,reachBounds } from './reach';
+import { distantContact,stabilizePointer } from './precision';
+import { centerReach,paperAxis,reachBounds } from './reach';
 import { filter } from './filter';
 import { selectHands } from './identity';
 import { thresholds } from './calibration';
@@ -85,6 +86,8 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
   }
   if(jump){end('fingertip tracking jumped',true);reset();state.tracking=tracking;state.armed=false;return{state,events,gesture:'NONE',status:'Fingertip tracking uncertain — release and show your tips',activeHand:state.identity!.side,commandReady:false};}
   const limits=thresholds(settings.calibration,frame.mobile);
+  if(frame.pairedRoles&&!settings.calibration&&!frame.mobile&&features.gesture!=='FIST'&&
+    distantContact(hand,frame.aspect??1,tracking.palm,features.pinch))limits.enter=.44;
   const second=selection.command;
   const secondFeatures=second?extractFeatures(second,state.commandFeatures,frame.aspect??1):undefined;
   state.commandFeatures=secondFeatures;
@@ -93,10 +96,10 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
     const reserved=context.paused || context.dialog || policy.waitingForPalm;
     const continuingContact=state.pinching && features.pinch<limits.exit && !policy.locked;
     const pose=reserved?'missing':continuingContact?'neutral':shortcutPose(hand,features,frame.aspect??1,settings.mirror,policy);
-    const canSwipe=!reserved && !policy.locked && !policy.editing &&
+    const canSwipe=(policy.pages?.count??2)>1 && !reserved && !policy.locked && !policy.editing &&
       state.mode==='hover' && !state.pinching && (secondFeatures?.pinch??Infinity)>limits.exit &&
       features.pinch>limits.exit && (features.extended.filter(Boolean).length>=3 || palmPose(hand,frame.aspect??1)==='OPEN_PALM');
-    const swipe=canSwipe?pageSwipeStep(state.pageSwipe,hand,frame.t,frame.aspect??1,settings.mirror):undefined;
+    const swipe=canSwipe?pageSwipeStep(state.pageSwipe,hand,frame.t,frame.aspect??1,settings.mirror,policy.pages):undefined;
     if(swipe)state.pageSwipe=swipe.state;
     else if(state.pageSwipe?.fired){
       const releaseSince=state.pageSwipe.releaseSince??frame.t;
@@ -128,11 +131,22 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
   const normalize=(n:number)=>(n-margin)/(1-2*margin);
   const mapX=(n:number)=>{
     const left=reach&&settings.mirror?1-reach.left-reach.width:reach?.left??0;
-    const x=normalize((n-left)/(reach?.width??1));
+    let x=normalize((n-left)/(reach?.width??1));
+    if(frame.paper&&frame.reach&&reach){
+      const rest=settings.mirror?1-frame.reach.x:frame.reach.x;
+      const center=normalize((rest-left)/reach.width);
+      const {left:a,right:b}=frame.paper;
+      x=centerReach(x,center,a,b);
+    }
     return frame.paper?paperAxis(x,frame.paper.left,frame.paper.right):x;
   };
   const mapY=(n:number)=>{
-    const y=normalize((n-(reach?.top??0))/(reach?.height??1));
+    let y=normalize((n-(reach?.top??0))/(reach?.height??1));
+    if(frame.paper&&frame.reach&&reach){
+      const center=normalize((frame.reach.y-reach.top)/reach.height);
+      const {top:a,bottom:b}=frame.paper;
+      y=centerReach(y,center,a,b);
+    }
     return frame.paper?paperAxis(y,frame.paper.top,frame.paper.bottom):y;
   };
   const x=mapX(settings.mirror?1-anchor.x:anchor.x),y=mapY(anchor.y);
@@ -140,7 +154,7 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
     const wrist=hand.landmarks[0], tip=hand.landmarks[8];
     const moved=Math.hypot(wrist.x-previousIdentity.wrist.x,(wrist.y-previousIdentity.wrist.y)*(frame.aspect??1));
     const jumped=previous.tracking && Math.hypot(tip.x-previous.tracking.tips[0].x,tip.y*(frame.aspect??1)-previous.tracking.tips[0].y)>.11;
-    if(frame.t-previousIdentity.t>lossGrace || moved>.07 || jumped || ratio>=limits.exit || features.gesture==='FIST') {
+    if(frame.t-previousIdentity.t>lossGrace || moved>Math.min(.07,tracking.palm*1.15) || jumped || ratio>=limits.exit || features.gesture==='FIST') {
       end('hand returned in a different position or pose',true);
       state.armed=false;
     }
@@ -149,11 +163,17 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
   const wasPinching=state.pinching;
   Object.assign(state,observePinch(state,features,limits,frame.t,frame.mobile||frame.pairedRoles));
   // Candidate starts at the first observed sample crossing 0.6, before close confirmation.
-  if(!wasPinching){if(frame.mobile && ratio>=limits.exit && features.gesture!=='FIST')state.armed=true;if(ratio>=limits.lead){state.candidate=undefined;state.ring=[];state.armed=true;}else if(state.candidate===undefined)state.candidate=frame.t;}
+  if(!wasPinching){if((frame.mobile||frame.pairedRoles) && ratio>=limits.exit && features.gesture!=='FIST')state.armed=true;if(ratio>=limits.lead){state.candidate=undefined;state.ring=[];state.armed=true;}else if(state.candidate===undefined)state.candidate=frame.t;}
   // Keep hand smoothing and stroke distances comparable across display sizes.
   const unit=Math.min(1.8,Math.max(.65,Math.min(width,height)/900));
   const oldX=state.fx?.value,oldY=state.fy?.value;
-  state.fx=filter(x*width/unit,frame.t,state.fx,settings.smoothness,maxGap);state.fy=filter(y*height/unit,frame.t,state.fy,settings.smoothness,maxGap);
+  if(frame.pairedRoles){
+    const next=stabilizePointer(x*width/unit,y*height/unit,frame.t,state.fx,state.fy,settings.smoothness,tracking.palm,maxGap);
+    state.fx=next.fx;state.fy=next.fy;
+  }else{
+    state.fx=filter(x*width/unit,frame.t,state.fx,settings.smoothness,maxGap);
+    state.fy=filter(y*height/unit,frame.t,state.fy,settings.smoothness,maxGap);
+  }
   // Limit cursor displacement on the confirmation frame, in CSS pixels.
   const onset=state.pinching&&!wasPinching;
   if(onset&&oldX!==undefined&&oldY!==undefined){const dx=state.fx.value-oldX,dy=state.fy.value-oldY,d=Math.hypot(dx,dy);if(d>8){state.fx={...state.fx,value:oldX+dx*8/d};state.fy={...state.fy,value:oldY+dy*8/d};}}

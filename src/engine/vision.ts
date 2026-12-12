@@ -2,10 +2,11 @@ import { palmOf } from './gestures/presenter';
 import type { Hand } from './gestures/types';
 import { createVisionBackend, type VisionBackend } from './vision-backend';
 import { fullFrameHand, type CameraRegion } from './gesture-crop';
+import { LatestFrame } from './latest-frame';
 import { FrameGate } from './frameGate';
 import { acquireCamera } from './camera-request';
 import { watchCameraFrames } from './camera-frames';
-import { sourceRect,CameraBudget,cameraInputPlan,inputSize,liftCameraShadows,meterHandLight } from './camera-input';
+import { recoveryRegion,sourceRect,CameraBudget,cameraInputPlan,inputSize,liftCameraShadows,meterHandLight } from './camera-input';
 
 export type TrackedHand=Hand;
 export interface CaptureMetrics {
@@ -130,19 +131,22 @@ export class CameraTracker {
       } catch {return NaN;}
     }:undefined;
 
-    this.stopFrames=watchCameraFrames(this.video,t=>{
-      lastFrame=t;
-      const captureFPS=frameRate(captured,t);
-      if(this.gate.busy) return;
+    let captureFPS=0;
+    const queue=new LatestFrame(async t=>{
+      if(this.gate.busy||this.stopped)return;
       const width=this.video.videoWidth,height=this.video.videoHeight;
       if(!width||!height)return;
       const aspect=height/width;
       if(lastAspect && Math.abs(aspect-lastAspect)>.035){this.region=undefined;this.meterRegion=undefined;lightCurve=undefined;lastLight=-Infinity;misses=0;}
       lastAspect=aspect;
-      void this.gate.run(async ()=>{
+      await this.gate.run(async ()=>{
         const start=performance.now();
         const plan=cameraInputPlan(this.region,misses,budget.compact,this.scanDetail,this.fixedRegion);
-        const region=cropContext?plan.region:undefined;
+        // On the first miss, widen immediately instead of repeating a crop
+        // that the presenter has just swept out of.
+        const region=!cropContext?undefined:
+          this.trackingMissing&&misses===1&&plan.region&&!this.fixedRegion
+            ?recoveryRegion(plan.region,1):plan.region;
         const flipY=this.flipY&&!!cropContext;
         if(t-lastLight>(misses?160:300) && ctx) {
           try {
@@ -182,7 +186,7 @@ export class CameraTracker {
         const result=await deadline(backend.infer(input,t),4500,'Hand tracking stopped responding.');
         if(region)result.hands=result.hands.map(hand=>fullFrameHand(hand,region));
         // A malformed detection must not keep resetting the search to full frame.
-        result.hands=result.hands.filter(h=>palmOf(h,aspect,t));
+        result.hands=result.hands.map(h=>({...h,sourceWidth:width})).filter(h=>palmOf(h,aspect,t));
         return {...result,backend:backend.mode,pipeline:performance.now()-start};
       },result=>{
         budget.observe(result.pipeline,t);
@@ -199,7 +203,13 @@ export class CameraTracker {
           if(!this.stopped) this.trackFrames(track,true,mobileCapture,deviceId);
         },failure=>this.fail(failure));
       });
+    });
+    const unsubscribe=watchCameraFrames(this.video,t=>{
+      lastFrame=t;
+      captureFPS=frameRate(captured,t);
+      queue.push(t);
     },fingerprint);
+    this.stopFrames=()=>{queue.stop();unsubscribe();};
 
     this.watchdog=setInterval(()=>{
       const gap=performance.now()-lastFrame;

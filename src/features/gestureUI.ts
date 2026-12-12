@@ -1,10 +1,15 @@
 export interface UITarget {element:HTMLElement;rect:DOMRect;}
 export function activeDialog(){return document.activeElement?.closest('dialog[open]')??Array.from(document.querySelectorAll('dialog[open]')).at(-1);}
+// Hardware setup and recording require a physical click. Only Pause/Resume
+// is allowed to receive the camera's own synthetic input.
+export function airControlAllowed(inCamera:boolean,pauseControl:boolean){
+  return !inCamera||pauseControl;
+}
 export function gestureTarget(x:number,y:number):UITarget|undefined {
   const hit=document.elementFromPoint(x,y),dialog=activeDialog();
   if(dialog&&hit&&!dialog.contains(hit))return;
   const element=hit?.closest<HTMLElement>('[data-gesture]');
-  if(!element||element.matches(':disabled,[aria-disabled="true"]')||element.closest('[inert],[hidden]'))return;
+  if(!element||!airControlAllowed(!!element.closest('.camera-panel'),element.hasAttribute('data-air-pause'))||element.matches(':disabled,[aria-disabled="true"]')||element.closest('[inert],[hidden]'))return;
   const rect=element.getBoundingClientRect();
   if(rect.width<8||rect.height<8)return;
   return{element,rect};

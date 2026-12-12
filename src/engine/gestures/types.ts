@@ -21,6 +21,9 @@ export interface EngineState extends PinchState {
   t: number; identity?: Identity; identityConfig?: string; features?: Features; commandFeatures?: Features;
   contact?:import('./precision').ContactAnchor;
   edgeSince?:number;
+  closure?:import('./pinch').Closure;
+  // Only an interrupted ink stroke can create this short-lived permit.
+  resume?:{t:number;x:number;y:number;palm:number;side:string;first?:Sample;count:number};
   indexSince?:number;
   indexBlocked?:boolean;
   fx?: FilterState; fy?: FilterState; heldThroughLoss?:boolean;

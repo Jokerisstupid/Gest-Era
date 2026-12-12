@@ -3,6 +3,8 @@ import type { Hand } from './types';
 
 type Palm = { x:number; y:number; size:number; width:number; side:string; score:number; t:number };
 const recoveryMs=800;
+// Preserve rival evidence even when a tighter crop temporarily hides it.
+const rivalLifetime=800;
 export const isolatedRecoveryMs=2600;
 export type HandRole = 'draw' | 'command';
 export function palmOf(hand:Hand, aspect:number, t:number):Palm | undefined {
@@ -27,6 +29,10 @@ function rankPalm(previous:Palm, hands:Hand[], aspect:number,t:number,maxAge=400
     const distance=Math.hypot(palm.x-previous.x,(palm.y-previous.y)*aspect);
     const scale=Math.abs(Math.log(palm.size/previous.size));
     const width=Math.abs(Math.log(palm.width/previous.width));
+    // Knuckle span collapses when the hand turns edge-on. Compare the
+    // wrist and middle MCP segment independently of projected width.
+    const roll=dt<=200 && scale<.3 && distance<previous.size*.62 &&
+      Math.min(previous.width/previous.size,palm.width/palm.size)<.48;
     const reach=dt>400?Math.min(.10,previous.size*.75):Math.min(.21,previous.size*.48+Math.min(dt,230)*.00085);
     // A fast sweep can travel farther than the stationary gate during a
     // missed frame. Permit only motion along the last confirmed trajectory.
@@ -37,8 +43,8 @@ function rankPalm(previous:Palm, hands:Hand[], aspect:number,t:number,maxAge=400
         (palm.y-previous.y-velocity.y*horizon)*aspect);
       if(distance<.30 && residual<reach*.78)error=Math.min(distance,residual+reach*.18);
     }
-    if(error>reach || scale>(dt>400?.32:.56) || width>.8)return [];
-    if(previous.score>.86 && palm.score>.86 && palm.side!==previous.side && (dt>180 || distance>previous.size*.28))return [];
+    if(error>reach || scale>(dt>400?.32:.56) || (width>.8 && !roll))return [];
+    if(!roll && previous.score>.86 && palm.score>.86 && palm.side!==previous.side && (dt>180 || distance>previous.size*.28))return [];
     return [{hand,palm,cost:error/reach+.7*scale+.25*width+(palm.side!==previous.side?.18:0)}];
   }).sort((a,b)=>a.cost-b.cost);
   const ambiguous=!!ranked[1] && ranked[1].cost-ranked[0].cost<.42;
@@ -66,6 +72,8 @@ export class PresenterHands {
   private velocity?:Velocity;
   private command?:Palm;
   private others:Palm[]=[];
+  private lastOpen=false;
+  private sweep?:{start:Palm;last:Palm;count:number};
   private conflictUntil=-Infinity;
   private overlapAt=-Infinity;
   private pending?:Palm;
@@ -74,7 +82,7 @@ export class PresenterHands {
   private confirmations=0;
   get lastDrawingPalm(){return this.draw;}
   private resetMotion(){
-    this.velocity=this.pending=undefined;
+    this.lastOpen=false;this.sweep=undefined;this.velocity=this.pending=undefined;
     this.overlapAt=this.conflictUntil=-Infinity;
     this.trustedSide=undefined;
     this.recentMatches=this.confirmations=0;
@@ -126,6 +134,29 @@ export class PresenterHands {
     if(longGap && this.confirmations<2)return;
     return {hand,palm:p,cost:1};
   }
+  // A rapid open-palm sweep can outrun the ROI in one camera interval.
+  // Require motion at two successive locations, consistent hand scale,
+  // direction and pose. Never use this path to resume a pen or command.
+  private followSweep(hands:Hand[],aspect:number,t:number){
+    const old=this.draw!,hand=hands[0],last=this.sweep;
+    if(!hand && last && t-last.last.t<160)return;
+    this.sweep=undefined;
+    if(hands.length!==1 || this.command || this.others.length || t<this.conflictUntil ||
+       !this.lastOpen || this.recentMatches<3 || t-old.t>490)return;
+    const p=palmOf(hand,aspect,t);
+    if(!p || p.side!==this.trustedSide || p.score<.8 || Math.abs(Math.log(p.size/old.size))>.32 ||
+       Math.abs(Math.log(p.width/old.width))>.55 || palmPose(hand,aspect)!=='OPEN_PALM' ||
+       (extractFeatures(hand,undefined,aspect)?.pinch??0)<.62)return;
+    const dx=p.x-old.x,dy=(p.y-old.y)*aspect;
+    if(Math.abs(dx)>Math.min(.42,old.size*6) || Math.abs(dx)<1.9*Math.abs(dy))return;
+    const prior=last?.last;
+    const consistent=prior && t-prior.t>=12 && t-prior.t<=210 && (prior.x-old.x)*dx>0 &&
+      Math.abs(p.x-prior.x)<Math.min(.17,p.size*2) && Math.abs(p.y-prior.y)*aspect<p.size*.75;
+    const track=consistent?{...last,last:p,count:last.count+1}:{start:p,last:p,count:1};
+    this.sweep=track;
+    const evidence=(track.start.x-old.x)*(p.x-track.start.x);
+    if(track.count>=2 && evidence>Math.abs(dx)*p.size*.12)return {hand,palm:p,cost:1};
+  }
   follow(hands:Hand[],aspect:number,t:number){
     if(!this.draw)return {};
     const isolated=!this.command && !this.others.length && this.draw.t>=this.conflictUntil;
@@ -140,7 +171,7 @@ export class PresenterHands {
     const candidates=rankPalm(this.draw,hands,aspect,t,recoveryMs,
       this.command||this.others.length||hands.length!==1?undefined:this.velocity);
     if(candidates.ambiguous){this.clear();return {};}
-    const draw=candidates.match??this.confirmReturn(hands,aspect,t);
+    const draw=candidates.match??this.followSweep(hands,aspect,t)??this.confirmReturn(hands,aspect,t);
     if(this.command && t-this.command.t>recoveryMs)this.command=undefined;
     const second=this.command && rankPalm(this.command,hands,aspect,t,recoveryMs);
     if(second?.ambiguous)this.command=undefined;
@@ -155,7 +186,7 @@ export class PresenterHands {
       const updated=known.map(p=>rankPalm(p,visible,aspect,t,recoveryMs).match?.palm??p);
       for(const h of visible){
         const palm=palmOf(h,aspect,t);
-        if(!palm || this.pending || updated.some(p=>matchPalm(p,[h],aspect,t)))continue;
+        if(!palm || this.pending || this.sweep || updated.some(p=>matchPalm(p,[h],aspect,t)))continue;
         const distance=Math.hypot(palm.x-this.draw.x,(palm.y-this.draw.y)*aspect);
         if(distance>Math.max(.14,this.draw.size*1.25))updated.push(palm);
       }
@@ -170,7 +201,11 @@ export class PresenterHands {
         if(otherMatch && otherMatch.cost<=command.cost+.10){this.command=undefined;command=undefined;}
       }
     }
-    this.others=hands.filter(h=>h!==draw.hand && h!==command?.hand).flatMap(h=>palmOf(h,aspect,t)??[]);
+    const rivals=hands.filter(h=>h!==draw.hand && h!==command?.hand);
+    const hidden=this.others.filter(p=>t-p.t<=rivalLifetime &&
+      !rankPalm(p,rivals,aspect,t,rivalLifetime).match);
+    this.others=[...rivals.flatMap(h=>palmOf(h,aspect,t)??[]),...hidden].slice(0,3);
+    this.sweep=undefined;
     const dt=t-this.draw.t;
     const dx=draw.palm.x-this.draw.x,dy=draw.palm.y-this.draw.y;
     const speed=Math.hypot(dx,dy*aspect)/dt;
@@ -180,7 +215,8 @@ export class PresenterHands {
     this.recentMatches=hands.length===1?this.recentMatches+1:0;
     // A low-confidence left/right flip while the wrist rolls should not
     // redefine which hand may rejoin after a gap.
-    if(draw.palm.score>.9 && draw.palm.side===this.draw.side)this.trustedSide=draw.palm.side;
+    if(draw.palm.score>.9 && draw.palm.side===this.draw.side && this.recentMatches>=3)this.trustedSide=draw.palm.side;
+    this.lastOpen=hands.length===1 && palmPose(draw.hand,aspect)==='OPEN_PALM';
     this.draw=draw.palm;
     if(command)this.command=command.palm;
     return {draw:draw.hand,command:command?.hand};

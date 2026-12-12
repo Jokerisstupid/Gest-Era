@@ -5,7 +5,7 @@ import { Camera, Download, Hand, LoaderCircle, Pause, Play, Settings2, VideoOff,
 import { palmOf, matchPalm, isolatedRecoveryMs, PresenterHands, type HandRole } from '../engine/gestures/presenter';
 import { ReachAdjustment } from '../engine/gestures/reach';
 import { HandCyclePairing, SteadyPalm, palmPose } from '../engine/gestures/hand-shortcuts';
-import { pairRegion, presenterRegion, type CameraRegion } from '../engine/gesture-crop';
+import { pairRegion, presenterRegion, trackingWindow, type CameraRegion } from '../engine/gesture-crop';
 import type { Hand as DetectedHand } from '../engine/gestures/types';
 import { CameraTracker } from '../engine/vision';
 import { extractFeatures } from '../engine/gestures/features';
@@ -78,7 +78,8 @@ export default function CameraPanel({onIndexPen,pageIndex,pageCount,drill,onReco
   const [metrics,setMetrics]=useState({fps:0,captureFPS:0,aspect:.75,pipeline:0,backend:'Starting',palmPixels:0,inference:0,hands:0,gesture:'NONE',activeHand:'None',state:'HOVER',lowLight:false,glare:false,width:0,height:0,compatible:true});
   const [devices,setDevices]=useState<MediaDeviceInfo[]>([]),[device,setDevice]=useState(''),[retry,setRetry]=useState(0);
   const [options,setOptions]=useState<Record<string,boolean>>({});
-  const cameraKey='gestera-video-'+(device||'default')+'-';
+  const [defaultId,setDefaultId]=useState('');
+  const cameraKey='gestera-video-'+(device||defaultId||'default')+'-';
   const preference=(name:string,fallback=false)=>options[cameraKey+name]??cameraPreference(cameraKey+name,fallback);
   const indexPen=preference('index-pen');
   const indexActive=indexPen&&!drill&&!presentation&&(tool==='pen'||tool==='highlighter');
@@ -86,10 +87,13 @@ export default function CameraPanel({onIndexPen,pageIndex,pageCount,drill,onReco
   indexRef.current=indexActive;
   useEffect(()=>{onIndexPen?.(indexActive);},[onIndexPen,indexActive]);
   const flipY=preference('vertical');
+  const mirror=preference('mirror',settings.mirror);
   const wide=preference('wide',/Windows/.test(navigator.userAgent)&&navigator.maxTouchPoints>0&&screen.width>=1600);
+  const mirrorRef=useRef(mirror);mirrorRef.current=mirror;
+  useEffect(()=>{const tracker=activeTracker.current;if(tracker && tracker.wide!==wide)void tracker.setWide(wide);},[wide]);
   function setCameraOption(name:string,value:boolean){
     try{localStorage.setItem(cameraKey+name,String(value));}catch{ /* Session only. */ }
-    if(name==='index-pen'){
+    if(name==='index-pen'||name==='mirror'){
       resetInput.current();
       setOptions(old=>({...old,[cameraKey+name]:value}));
       return;
@@ -121,10 +125,25 @@ export default function CameraPanel({onIndexPen,pageIndex,pageCount,drill,onReco
     resetInput.current=(open=false)=>{finish('presenter selection changed');state.armed=open;};
     cyclePairing.current.reset();
     let practiceMotion=new PracticeMotion(),lastDrill:Drill|'done'|undefined;
-    let lastPage=-Infinity,aspect=0,detailUntil=-Infinity;
+    let aspect=0,detailUntil=-Infinity;
     const tracker=new CameraTracker(video.current,(hands,m)=>{
       if(!alive)return;if(key!==callbacks.current.sessionKey){const latch=state.shortcut,swipe=state.pageSwipe;finish('page changed');if(swipe?.fired)state.pageSwipe=swipe;if(latch)state.shortcut={...latch,pose:'missing',last:m.t,since:m.t};key=callbacks.current.sessionKey;}
-      if(!loaded){loaded=true;setLoading(false);void navigator.mediaDevices.enumerateDevices().then(ds=>{if(alive)setDevices(ds.filter(d=>d.kind==='videoinput'));}).catch(()=>{});}
+      if(!loaded){loaded=true;setLoading(false);
+        if(!device && m.cameraId && defaultId!==m.cameraId){
+          // Migrate settings keyed by the default camera once.
+          try{
+            if(!localStorage.getItem('gestera-default-migrated')){
+              for(const name of ['wide','vertical','index-pen','mirror']){
+                const value=localStorage.getItem('gestera-video-default-'+name);
+                const key='gestera-video-'+m.cameraId+'-'+name;
+                if(value!==null && localStorage.getItem(key)===null)localStorage.setItem(key,value);
+              }
+              localStorage.setItem('gestera-default-migrated','1');
+            }
+          }catch{/* Session settings are still available. */}
+          setDefaultId(m.cameraId);
+        }
+        void navigator.mediaDevices.enumerateDevices().then(ds=>{if(alive)setDevices(ds.filter(d=>d.kind==='videoinput'));}).catch(()=>{});}
       if(aspect && Math.abs(m.aspect-aspect)>.035)chooseRole('draw');
       aspect=m.aspect;
       const previousPalm=owner.current.lastDrawingPalm;
@@ -173,9 +192,9 @@ export default function CameraPanel({onIndexPen,pageIndex,pageCount,drill,onReco
         const before=lastFrame.drawing?.landmarks[0],now=owned.draw.landmarks[0],dt=m.t-lastFrame.t;
         const lead=(delta:number)=>Math.max(-.10,Math.min(.10,delta*Math.min(1.5,90/dt)));
         const motion=before&&dt>0&&dt<200?{x:lead(now.x-before.x),y:lead(now.y-before.y)}:undefined;
-        tracker.region=presenterRegion(owned.draw,tracker.region,motion);
+        tracker.region=trackingWindow(owned.draw,m.aspect,tracker.region,motion);
       }
-      const frame:Frame={t:m.t,indexPen:indexRef.current,reach:reach.current?{...reach.current}:undefined,hands:active,pairedRoles:true,paper:callbacks.current.paperArea(),inputMirrored:m.inputMirrored,aspect:m.aspect,fps:m.fps,mobile:/Android|iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1),viewport:{width:window.innerWidth,height:window.innerHeight}},compatible=profileMatches(currentSettings.current.calibration,m.cameraId,m.aspect,pairedSide.current??drawingHand(currentSettings.current)),s:GestureSettings=recordRef.current&&recordSettings.current?recordSettings.current:{...currentSettings.current,calibration:compatible?currentSettings.current.calibration:undefined};activeSettings.current=s;
+      const frame:Frame={t:m.t,indexPen:indexRef.current,reach:reach.current?{...reach.current}:undefined,hands:active,pairedRoles:true,paper:callbacks.current.paperArea(),inputMirrored:m.inputMirrored,aspect:m.aspect,fps:m.fps,mobile:/Android|iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1),viewport:{width:window.innerWidth,height:window.innerHeight}},compatible=profileMatches(currentSettings.current.calibration,m.cameraId,m.aspect,pairedSide.current??drawingHand(currentSettings.current)),s:GestureSettings=recordRef.current&&recordSettings.current?recordSettings.current:{...currentSettings.current,mirror:mirrorRef.current,calibration:compatible?currentSettings.current.calibration:undefined};activeSettings.current=s;
       if(recordRef.current&&records.current.length<5400)records.current.push({...frame,label:labelRef.current});
       const dialog=!!document.querySelector('dialog[open]');
       const drill=callbacks.current.drill;
@@ -222,7 +241,7 @@ export default function CameraPanel({onIndexPen,pageIndex,pageCount,drill,onReco
           return;
         }
         if(e.type==='toggle-lock'){callbacks.current.onToggleLock();return;}
-        if(e.type==='page'){if(m.t-lastPage<360)return;lastPage=m.t;}
+        // Swipe and hold recognizers own their latches, including boundary handling.
         callbacks.current.onInput(e);
       });
       // A sweep cannot prime a click when the hand closes at the end.
@@ -233,15 +252,16 @@ export default function CameraPanel({onIndexPen,pageIndex,pageCount,drill,onReco
       dwell=ui.state;
       if(ui.click&&target&&drill){if(practicing&&(drill==="select"||drill==="color"||drill==="text"))callbacks.current.onRecognized();}
       else if(ui.click&&target){callbacks.current.onInput({type:'end',reason:'UI click'});target.element.click();}
-      cursor.current?.update({x,y,visible:!!output.cursor,pinching:state.pinching||state.mode==='ink',radius:currentSettings.current.eraserRadius,eraser:(output.cursor?.eraser??false)||callbacks.current.tool==='eraser',progress:ui.progress,overUI:!!target,laser:(callbacks.current.presentation||callbacks.current.tool==='laser')&&!target,label:target?.element.getAttribute('aria-label')??(output.cursor?.eraser?'Erase':state.mode==='ink'&&frame.indexPen?'Write':output.gesture==='PINCH'?(state.armed?'Pinch':'Release'):'')});
+      cursor.current?.update({x,y,visible:!!output.cursor,pinching:state.mode==='ink'||(state.pinching&&!!target),radius:currentSettings.current.eraserRadius,eraser:(output.cursor?.eraser??false)||callbacks.current.tool==='eraser',progress:ui.progress,overUI:!!target,laser:(callbacks.current.presentation||callbacks.current.tool==='laser')&&!target,label:target?.element.getAttribute('aria-label')??(output.cursor?.eraser?'Erase':state.mode==='ink'&&frame.indexPen?'Write':output.gesture==='PINCH'?(state.mode==='ink'?'Write':state.resume?'Confirm':state.armed?'Pinch':'Open fingers'):'')});
       const ctx=overlay.current?.offsetHeight?overlay.current.getContext('2d'):null;if(ctx){ctx.clearRect(0,0,320,240);hands.forEach(h=>{ctx.fillStyle=active.includes(h)?'#66ddc1':'#9aaac3';ctx.beginPath();for(const p of h.landmarks){const x=(s.mirror?1-p.x:p.x)*320,y=p.y*240;ctx.moveTo(x+2,y);ctx.arc(x,y,2,0,Math.PI*2);}ctx.fill();});}
       // Keep marker hit tests and drawing coordinates on the same observation.
       if(selecting.current)setMarkers(hands.filter(h=>selecting.current==='draw'||h!==owned.draw).flatMap(h=>palmOf(h,m.aspect,m.t)??[]));
       if(m.t-lastUI>160){
-        setMetrics({...m,palmPixels:Math.round((output.state.tracking?.palm??0)*m.width),hands:hands.length,gesture:output.gesture,activeHand:output.activeHand,state:state.mode.toUpperCase(),compatible});
+        setMetrics({...m,palmPixels:owned.draw?Math.round((output.state.tracking?.palm??0)*m.width):0,hands:hands.length,gesture:tracker.trackingMissing?'SEARCHING':output.gesture==='PINCH' && state.mode==='hover'?
+          (target?'CONTROL':state.resume?'CONFIRMING':!state.armed?'RELEASE':frame.indexPen?'INDEX PEN':'POINTER'):output.gesture,activeHand:output.activeHand,state:tracker.trackingMissing?'PAIRED':state.mode.toUpperCase(),compatible});
         callbacks.current.onStatus(selecting.current?(selecting.current==='draw'&&quickStart.current?
           (returning.current?'Hold your palm open to reconnect':'Hold one palm open for a second, or tap its number'):
-          'Close and open your hand 3 times, or tap its number'):callbacks.current.locked?'Board locked':neutralRequired.current?'Open your drawing palm to start':tracker.trackingMissing?'Finding your paired hand':output.status);lastUI=m.t;
+          'Close and open your hand 3 times, or tap its number'):callbacks.current.locked?'Board locked':neutralRequired.current?'Open your drawing palm to start':tracker.trackingMissing?'Tracking paused - show the same palm':output.status);lastUI=m.t;
       }
     },message=>{if(alive){finish('camera error');setFolded(false);setPreview(true);setMetrics(m=>({...m,hands:0,fps:0,captureFPS:0}));setError(message);setLoading(false);callbacks.current.onStatus('Camera stopped — mouse and touch ready');}},()=>{
       if(!alive)return;
@@ -258,17 +278,17 @@ export default function CameraPanel({onIndexPen,pageIndex,pageCount,drill,onReco
     return()=>{alive=false;activeTracker.current=undefined;tracker.stop();finish('camera closed');document.removeEventListener('visibilitychange',visibility);};
   },[device,retry,flipY]);
   const saveRecording=()=>{setRecording(false);download(new Blob([JSON.stringify({source:'real-camera',version:2,metadata:{sdk:'@mediapipe/tasks-vision',inputMirrored:false,settings:recordSettings.current??activeSettings.current,labels:'user-selected per-frame; unlabeled frames excluded from accuracy scores'},frames:records.current})],{type:'application/json'}),'gestera-labeled-landmarks.json');records.current=[];};
-  return <><HandCursor ref={cursor}/><section className={`camera-panel gesture-camera ${folded && !error?'is-folded':''}`} aria-label="Gesture control"><div className="camera-head"><span><span className={error?'status-dot warning':'status-dot'}/>{error?'Camera unavailable':loading?'Starting camera':neutralRequired.current?'Open palm to start':folded?Math.round(metrics.fps)+' fps | '+metrics.hands+' hands':'Gesture control'}</span><button data-gesture className="camera-fold" aria-expanded={!folded} onClick={()=>setFolded(v=>!v)}>{folded?"Expand":"Hide"}</button><button data-gesture aria-label="Stop camera" onClick={onClose}><X size={17}/></button></div><div className={error?'camera-view has-error':preview?'camera-view':'camera-view preview-hidden'}><div className="camera-feed" style={{aspectRatio:1/metrics.aspect}}><video ref={video} muted autoPlay playsInline style={{transform:`scale(${settings.mirror?-1:1},${flipY?-1:1})`}}/><canvas ref={overlay} width={320} height={240}/>{selection==='draw' && <button className="focus-hand" aria-label="Focus detection on a part of the camera preview" onClick={e=>{
+  return <><HandCursor ref={cursor}/><section className={`camera-panel gesture-camera ${folded && !error?'is-folded':''}`} aria-label="Gesture control"><div className="camera-head"><span><span className={error?'status-dot warning':'status-dot'}/>{error?'Camera unavailable':loading?'Starting camera':neutralRequired.current?'Open palm to start':folded?Math.round(metrics.fps)+' fps | '+metrics.hands+' hands':'Gesture control'}</span><button data-gesture className="camera-fold" aria-expanded={!folded} onClick={()=>setFolded(v=>!v)}>{folded?"Expand":"Hide"}</button><button data-gesture aria-label="Stop camera" onClick={onClose}><X size={17}/></button></div><div className={error?'camera-view has-error':preview?'camera-view':'camera-view preview-hidden'}><div className="camera-feed" style={{aspectRatio:1/metrics.aspect}}><video ref={video} muted autoPlay playsInline style={{transform:`scale(${mirror?-1:1},${flipY?-1:1})`}}/><canvas ref={overlay} width={320} height={240}/>{selection==='draw' && <button className="focus-hand" aria-label="Focus detection on a part of the camera preview" onClick={e=>{
         const box=e.currentTarget.getBoundingClientRect();
         const x=e.detail?(e.clientX-box.left)/box.width:.5,y=e.detail?(e.clientY-box.top)/box.height:.5;
         const size=wide?.32:.46,origin=(n:number)=>Math.min(1-size,Math.max(0,n-size/2));
-        steady.current.reset();cyclePairing.current.reset();focusRegion.current={x:origin(settings.mirror?1-x:x),y:origin(y),size};setMarkers([]);
+        steady.current.reset();cyclePairing.current.reset();focusRegion.current={x:origin(mirror?1-x:x),y:origin(y),size};setMarkers([]);
       }}/>}
-      {selection==='draw' && focusRegion.current && <div aria-hidden="true" className="focus-frame" style={{left:100*(settings.mirror?1-focusRegion.current.x-focusRegion.current.size:focusRegion.current.x)+'%',top:100*focusRegion.current.y+'%',width:100*focusRegion.current.size+'%',height:100*focusRegion.current.size+'%'}}/>}
-      {selection && markers.map((marker,i)=><button key={i} type="button" className="pair-hand" aria-label={'Pair hand '+(i+1)+' at '+Math.round((settings.mirror?1-marker.x:marker.x)*100)+' percent across preview'} style={{left:(settings.mirror?1-marker.x:marker.x)*100+'%',top:marker.y*100+'%'}} onClick={()=>pair(marker)}>{i+1}</button>)}<div className="camera-region" style={{inset:settings.region*100+'%'}}/></div>{loading&&<div className="camera-message"><LoaderCircle className="spin" size={24}/><span>Starting camera and hand tracking</span></div>}{error&&<div className="camera-message" role="alert"><VideoOff size={24}/><p>{error}</p><button data-gesture className="btn primary" onClick={()=>{setError('');setLoading(true);setRetry(n=>n+1);}}>Restart camera</button></div>}{!error&&!loading&&!folded&&preview&&metrics.hands===0&&<span className="camera-nohand"><Hand size={15}/>Show your drawing hand</span>}</div>{!error&&<><div className="camera-metrics"><span>{metrics.palmPixels?`Palm ${metrics.palmPixels}px`:metrics.hands+' hands'}</span><span>{Math.round(metrics.fps)} fps</span><span>{Math.round(metrics.inference)} ms</span></div><div className="camera-state">{paused?'PAUSED':metrics.state} · {metrics.activeHand} · {metrics.gesture}</div>{!loading&&metrics.palmPixels>0&&metrics.palmPixels<30&&<p className="camera-hint">Small palm. Try Index pen if pinch is hard to see.</p>}{!loading&&metrics.lowLight&&<p className="camera-hint">Move toward a front light so the camera can see your fingertips.</p>}{!loading&&metrics.glare&&<p className="camera-hint">Strong backlight detected. Keep the light in front of your hand.</p>}{!metrics.compatible&&<p className="camera-hint">The saved profile belongs to another camera setup. Recalibrate here.</p>}<div className="camera-quick" style={{gridTemplateColumns:'1fr 1fr'}}>
+      {selection==='draw' && focusRegion.current && <div aria-hidden="true" className="focus-frame" style={{left:100*(mirror?1-focusRegion.current.x-focusRegion.current.size:focusRegion.current.x)+'%',top:100*focusRegion.current.y+'%',width:100*focusRegion.current.size+'%',height:100*focusRegion.current.size+'%'}}/>}
+      {selection && markers.map((marker,i)=><button key={i} type="button" className="pair-hand" aria-label={'Pair hand '+(i+1)+' at '+Math.round((mirror?1-marker.x:marker.x)*100)+' percent across preview'} style={{left:(mirror?1-marker.x:marker.x)*100+'%',top:marker.y*100+'%'}} onClick={()=>pair(marker)}>{i+1}</button>)}<div className="camera-region" style={{inset:settings.region*100+'%'}}/></div>{loading&&<div className="camera-message"><LoaderCircle className="spin" size={24}/><span>Starting camera and hand tracking</span></div>}{error&&<div className="camera-message" role="alert"><VideoOff size={24}/><p>{error}</p><button data-gesture className="btn primary" onClick={()=>{setError('');setLoading(true);setRetry(n=>n+1);}}>Restart camera</button></div>}{!error&&!loading&&!folded&&preview&&metrics.hands===0&&<span className="camera-nohand"><Hand size={15}/>Show your drawing hand</span>}</div>{!error&&<><div className="camera-metrics"><span>{metrics.palmPixels?`Palm ${metrics.palmPixels}px`:metrics.hands+' hands'}</span><span>{Math.round(metrics.fps)} fps</span><span>{Math.round(metrics.inference)} ms</span></div><div className="camera-state">{paused?'PAUSED':metrics.state} · {metrics.activeHand} · {metrics.gesture}</div>{!loading&&metrics.palmPixels>0&&metrics.palmPixels<30&&<p className="camera-hint">Small palm. Move closer or use Wide camera for more detail.</p>}{!loading&&metrics.lowLight&&<p className="camera-hint">Move toward a front light so the camera can see your fingertips.</p>}{!loading&&metrics.glare&&<p className="camera-hint">Strong backlight detected. Keep the light in front of your hand.</p>}{!metrics.compatible&&<p className="camera-hint">The saved profile belongs to another camera setup. Recalibrate here.</p>}<div className="camera-quick" style={{gridTemplateColumns:'1fr 1fr'}}>
         <button style={{gridColumn:'auto'}} disabled={recording||loading} aria-pressed={wide} onClick={()=>setCameraOption('wide',!wide)}>Wide camera: {wide?'on':'off'}</button>
         <button style={{gridColumn:'auto'}} disabled={recording||loading||!!drill||presentation} aria-pressed={indexPen} onClick={()=>setCameraOption('index-pen',!indexPen)}>Index pen: {indexPen?'on':'off'}</button>
-        <button style={{gridColumn:'auto'}} disabled={recording||loading} aria-pressed={settings.mirror} onClick={()=>{resetInput.current();settings.update({mirror:!settings.mirror});}}>Flip left/right</button>
+        <button style={{gridColumn:'auto'}} disabled={recording||loading} aria-pressed={mirror} onClick={()=>setCameraOption('mirror',!mirror)}>Flip left/right</button>
         <button style={{gridColumn:'auto'}} disabled={recording||loading} aria-pressed={flipY} onClick={()=>setCameraOption('vertical',!flipY)}>Flip up/down</button>
       </div>
       {indexPen&&!drill&&!presentation&&<p className="camera-hint">{indexActive?'Point to write. Open palm to lift. Two fingers erase.':'Choose Pen or Highlight to use the index pen.'}</p>}

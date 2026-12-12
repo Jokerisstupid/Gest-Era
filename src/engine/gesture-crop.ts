@@ -31,3 +31,21 @@ export function fullFrameHand(hand:Hand, region:CameraRegion):Hand {
 export function pairRegion(first:Hand,second:Hand){
   return presenterRegion({...first,landmarks:[...first.landmarks,...second.landmarks]});
 }
+
+// Adapt to the observed field of view. Don't move an ROI for every noisy
+// knuckle reading, or shrink it just because the user curled their fingers.
+export function trackingWindow(hand:Hand,aspect:number,previous?:CameraRegion,lead={x:0,y:0}){
+  const points=hand.landmarks;
+  const span=Math.hypot(points[0].x-points[9].x,(points[0].y-points[9].y)*aspect);
+  // Full-frame context is already sufficient at conventional laptop range.
+  if(span>=(previous && previous.size<.95 ? .125 : .105))return;
+  const next=presenterRegion(hand,previous,lead);
+  if(!previous || !next || previous===next)return next;
+  const margin=previous.size*.085;
+  const safe=points.every(p=>p.x+lead.x>=previous.x+margin && p.x+lead.x<=previous.x+previous.size-margin &&
+    p.y+lead.y>=previous.y+margin && p.y+lead.y<=previous.y+previous.size-margin);
+  if(safe && next.size>=previous.size*.60)return previous;
+  const size=Math.max(next.size,Math.min(previous.size,span*6));
+  const center=(value:number)=>Math.min(1-size,Math.max(0,value+(next.size-size)/2));
+  return {size,x:center(next.x),y:center(next.y)};
+}

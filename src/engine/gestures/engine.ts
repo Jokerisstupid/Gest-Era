@@ -1,5 +1,5 @@
 import { palmPose } from './hand-shortcuts';
-import { observePinch } from './pinch';
+import { observePinch, penClosure } from './pinch';
 import { clamp, cursorAnchor, extractFeatures } from './features';
 import {holdStep,pageSwipeStep,shortcutPose} from './shortcut-hold';
 import { contactAnchor,contactLimits,stabilizePointer } from './precision';
@@ -36,7 +36,7 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
     if(state.shortcut)state.shortcut=holdStep(state.shortcut,'missing',frame.t).state;
     state.pinching=false;state.closeFrames=0;state.closeSince=undefined;state.releaseFrames=0;
     state.heldThroughLoss=false;state.candidate=undefined;state.ring=[];
-    state.contact=undefined;state.edgeSince=undefined;state.indexSince=undefined;
+    state.closure=undefined;state.resume=undefined;state.contact=undefined;state.edgeSince=undefined;state.indexSince=undefined;
     state.fx=state.fy=undefined;state.features=state.commandFeatures=undefined;
     state.eraseFrames=0;state.eraseSince=undefined;state.tracking=undefined;
     state.transform=undefined;state.transformReady=0;
@@ -54,11 +54,24 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
   state.identityConfig=identityConfig;
   const maxGap=Math.max(frame.mobile?320:150,frame.fps?clamp(2400/frame.fps,150,450):150);
   const discontinuity=frame.t-previous.t>maxGap;
-  if(discontinuity){end('camera frame gap',true);reset();state.identity=frame.t-previous.t>300?undefined:state.identity;state.armed=previous.armed&&!previous.pinching;}
+  // A tracking outage may split a line. Remember the last *observed*
+  // position, not predicted ink. A UI interaction never grants this permit.
+  const mayResume=frame.pairedRoles && !frame.indexPen && !presentation && !context.dialog &&
+    !context.paused && !context.shortcuts?.locked && !context.shortcuts?.waitingForPalm &&
+    !context.overUI && context.allowInk!==false && frame.hands.length<2 &&
+    previous.identityConfig===identityConfig && previous.presentation===presentation;
+  const lastSample=previous.ring.at(-1);
+  const interrupted=mayResume && previous.mode==='ink' && previous.armed && previous.pinching &&
+      previous.edgeSince===undefined && lastSample && previous.tracking && previous.identity?
+    {x:lastSample.x,y:lastSample.y,t:lastSample.t,palm:previous.tracking.palm,side:previous.identity.side,count:0}:
+    mayResume?previous.resume:undefined;
+  const recover=interrupted && frame.t-interrupted.t<=560?interrupted:undefined;
+  if(!recover)state.resume=undefined;
+  if(discontinuity){end('camera frame gap',true);reset();state.identity=frame.t-previous.t>300?undefined:state.identity;state.armed=previous.armed&&!previous.pinching;state.resume=recover;}
   state.t=frame.t;
   const selection=frame.pairedRoles ? {...selectHands({...frame,hands:frame.hands.slice(0,1)},undefined,settings),command:frame.hands[1]} : selectHands(frame,state.identity,settings);
   const hand=selection.draw;
-  const lossGrace=frame.pairedRoles?Math.max(230,Math.min(maxGap,360)):frame.mobile?230:0;
+  const lossGrace=frame.pairedRoles?clamp(3100/(frame.fps||15),205,315):frame.mobile?230:0;
   if(!hand && state.shortcut)state.shortcut=holdStep(state.shortcut,'missing',frame.t).state;
   if(!hand && !context.paused && !context.dialog && !context.shortcuts?.locked && lossGrace>0 && !selection.ambiguous && state.mode==='ink' && state.identity && frame.t-state.identity.t<=lossGrace) {
     state.pageSwipe=state.pageSwipe?.fired?{...state.pageSwipe,releaseSince:undefined}:undefined;
@@ -70,7 +83,17 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
       frame.t-state.identity.t<=Math.min(270,lossGrace) && !context.dialog && !context.paused && !context.shortcuts?.locked){
     return {state,events,gesture:'NONE',status:'Finding your paired hand',activeHand:'None',commandReady:false};
   }
-  if(!hand){end('hand lost',true);reset();state.armed=previous.armed&&!previous.pinching;return{state,events,gesture:'NONE',status:selection.ambiguous?'Hands overlap — separate them':'Hand lost — bring it into view',activeHand:'None',commandReady:false};}
+  if(!hand){
+    end('hand lost',true);reset();
+    // Keep only the open reference through a short blank. Contact
+    // evidence must be collected again before any new ink is emitted.
+    if(mayResume && previous.closure && frame.t-previous.closure.t<=700){
+      state.closure={...previous.closure,count:0,active:false};
+    }
+    state.resume=recover?{...recover,count:0,first:undefined}:undefined;
+    state.armed=previous.armed&&!previous.pinching;
+    return {state,events,gesture:'NONE',status:selection.ambiguous?'Hands overlap - separate them':'Hand lost - bring it into view',activeHand:'None',commandReady:false};
+  }
   if(state.identity&&frame.t-state.identity.t<150&&Math.hypot(hand.landmarks[0].x-state.identity.wrist.x,(hand.landmarks[0].y-state.identity.wrist.y)*(frame.aspect??1))>.22){end('tracking position jumped',true);reset();state.armed=false;}
   const previousIdentity=state.identity;
   state.identity=selection.identity;
@@ -96,9 +119,11 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
   const policy=context.shortcuts;
   if(policy && frame.pairedRoles){
     const reserved=context.paused || context.dialog || policy.waitingForPalm;
-    const continuingContact=(state.pinching || state.closeFrames>0) && features.pinch<limits.exit && !policy.locked;
+    const continuingContact=!policy.locked && features.gesture!=='FIST' &&
+      (state.closure?.active || ((state.pinching || state.closeFrames>0 || features.pinch<limits.enter) &&
+      features.pinch<limits.exit));
     const pose=reserved?'missing':continuingContact?'neutral':shortcutPose(hand,features,frame.aspect??1,settings.mirror,policy);
-    const canSwipe=(policy.pages?.count??2)>1 && !reserved && !policy.locked && !policy.editing &&
+    const canSwipe=!state.closure?.active && (policy.pages?.count??2)>1 && !reserved && !policy.locked && !policy.editing &&
       state.mode==='hover' && !state.pinching && (secondFeatures?.pinch??Infinity)>limits.exit &&
       features.pinch>limits.exit && (features.extended.filter(Boolean).length>=3 || palmPose(hand,frame.aspect??1)==='OPEN_PALM');
     const swipe=canSwipe?pageSwipeStep(state.pageSwipe,hand,frame.t,frame.aspect??1,settings.mirror,policy.pages):undefined;
@@ -117,8 +142,12 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
       return {state,events,gesture:'OPEN_PALM',status:'Changing page',activeHand:hand.side,commandReady:false};
     }
     const held=holdStep(state.shortcut,pose,frame.t);
+    // A momentary curled finger during pen lift is not a lock command.
+    // Suppress ink while evaluating it without disarming an idle pen.
     if(policy.locked || policy.waitingForPalm || (pose!=='missing' && pose!=='neutral')){
-      end('board shortcut',true);reset();state.armed=false;
+      const keepArmed=state.armed && !state.pinching && state.mode==='hover' &&
+        !held.state.latched && !policy.locked && !policy.waitingForPalm;
+      end('board shortcut',true);reset();state.armed=keepArmed;
       state.features=features;state.tracking=tracking;state.shortcut=held.state;
       if(held.action==='lock')events.push({type:'toggle-lock'});
       else if(held.action)events.push({type:'page',direction:held.action==='next'?1:-1});
@@ -163,8 +192,15 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
     const wrist=hand.landmarks[0], tip=hand.landmarks[8];
     const moved=Math.hypot(wrist.x-previousIdentity.wrist.x,(wrist.y-previousIdentity.wrist.y)*(frame.aspect??1));
     const jumped=previous.tracking && Math.hypot(tip.x-previous.tracking.tips[0].x,tip.y*(frame.aspect??1)-previous.tracking.tips[0].y)>.11;
-    if(frame.t-previousIdentity.t>lossGrace || moved>Math.min(.07,tracking.palm*1.15) || jumped || (frame.indexPen?!pointing:ratio>=limits.exit) || features.gesture==='FIST') {
+    const prior=previous.ring.at(-1);
+    const brokenPath=frame.pairedRoles && prior &&
+      Math.hypot((x-prior.x)*width,(y-prior.y)*height)>Math.min(width,height)*.105;
+    if(brokenPath || frame.t-previousIdentity.t>lossGrace || moved>Math.min(.07,tracking.palm*1.15) || jumped || (frame.indexPen?!pointing:ratio>=limits.exit) || features.gesture==='FIST') {
       end('hand returned in a different position or pose',true);
+      state.resume=recover;state.ring=[];state.candidate=undefined;
+      if(state.closure)state.closure={...state.closure,count:0,active:false};
+      state.pinching=false;state.closeFrames=0;state.closeSince=undefined;state.releaseFrames=0;
+      state.fx=state.fy=undefined;state.contact=undefined;
       state.armed=false;
       if(frame.indexPen)state.indexBlocked=true;
     }
@@ -218,7 +254,34 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
     }else state.edgeSince=undefined;
   }
   const blocked=context.paused||context.dialog||(!captured&&(context.overUI||outside||context.allowInk===false));
-  if(blocked){end(context.overUI?'over UI':context.paused?'paused':'outside canvas',true);if(state.pinching || state.closeFrames>0)state.armed=false;state.ring=[];state.candidate=undefined;}
+  if(blocked){end(context.overUI?'over UI':context.paused?'paused':'outside canvas',true);if(state.pinching || state.closeFrames>0 || state.closure?.active)state.armed=false;state.ring=[];state.candidate=undefined;}
+
+  if(state.resume){
+    const token=state.resume;
+    const close=ratio<limits.enter && features.gesture!=='FIST' && tracking.palm>0 &&
+      Math.abs(Math.log(tracking.palm/token.palm))<.30 && hand.side===token.side;
+    const distance=Math.hypot((token.x-point.x)*width,(token.y-point.y)*height);
+    if(blocked || !mayResume || state.armed || !close || distance>.22*Math.min(width,height)){
+      state.resume=undefined;
+    }else{
+      const start=token.first??point;
+      const travel=Math.hypot((point.x-start.x)*width,(point.y-start.y)*height);
+      // Deliberate contact and fresh travel on paper start a separate
+      // segment. Never connect across the gap or stamp a stationary dot.
+      if(state.pinching && token.count>=1 && frame.t-start.t>=40 && travel>=4*unit && travel<90*unit){
+        state.armed=true;state.candidate=start.t;state.resume=undefined;
+        state.ring=state.ring.filter(p=>p.t>=start.t);
+      }else state.resume={...token,first:start,count:token.count+1};
+    }
+  }
+
+  const penEligible=frame.pairedRoles && context.allowDot && state.armed && !frame.indexPen &&
+    !settings.calibration && !blocked && !second && !presentation && !state.pageSwipe?.fired;
+  state.closure=penEligible?penClosure(state.closure,hand,features,frame.aspect??1,frame.t):undefined;
+  const firstClosure=state.closure?.active?state.ring.find(p=>p.t>=state.closure!.since):undefined;
+  const inferredContact=state.closure?.active===true && (state.mode==='ink' ||
+    (!!firstClosure && Math.hypot((point.x-firstClosure.x)*width,(point.y-firstClosure.y)*height)>6*unit));
+  if(inferredContact && !state.pinching && state.mode!=='ink')state.candidate=state.closure?.since;
 
   // Optional index pen uses an intentional one-finger hold on paper.
   // Pinches can still click controls and two-hand zoom remains available.
@@ -231,7 +294,7 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
     }else state.indexSince=undefined;
   }else {state.indexSince=undefined;state.indexBlocked=false;}
   const penDown=frame.indexPen?
-    state.indexSince!==undefined && frame.t-state.indexSince>=125:state.pinching;
+    state.indexSince!==undefined && frame.t-state.indexSince>=125:state.pinching||inferredContact;
 
   const zoomEnter=Math.min(limits.exit-.03,limits.enter+.12);
   const dualPinch=!blocked&&(captured||state.transformReady>0||state.armed)&&!!second&&(frame.pairedRoles||second.score>.7)&&features.gesture!=='FIST'&&secondFeatures?.gesture!=='FIST'&&features.pinch<(captured?limits.exit:zoomEnter)&&(secondFeatures?.pinch??Infinity)<(captured?limits.exit:zoomEnter);
@@ -290,6 +353,7 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
       else events.push({type:'point',point,erase:true});
     }
   }else if(context.presentation)end('presentation pointer',true);
-  const status=context.paused?'Paused — use Resume':context.overUI?(gesture==='POINT'?'Point steadily or pinch to select':'Over controls — point or pinch to select'):context.allowInk===false?'Outside paper — move onto the canvas':outside?'Move inside the writing area':state.mode==='ink'?(frame.indexPen?'Writing — open palm to lift':'Pinching — writing'):state.mode==='erase'?'Peace — erasing':context.presentation?'Point — laser':frame.indexPen?(state.indexBlocked?'Open palm to resume':'Point with one finger to write'):!state.armed?'Release pinch before continuing':'Not pinching — move to draw or choose a control';
-  return{state,events,cursor,gesture,status,activeHand:state.identity!.side,commandReady:state.command.ready>=3&&(settings.guardCommands===false||state.command.armed===true)};
+  const status=context.paused?'Paused — use Resume':context.overUI?(gesture==='POINT'?'Point steadily or pinch to select':'Over controls — point or pinch to select'):context.allowInk===false?'Outside paper — move onto the canvas':outside?'Move inside the writing area':state.mode==='ink'?(frame.indexPen?'Writing — open palm to lift':'Pinching — writing'):state.mode==='erase'?'Peace — erasing':context.presentation?'Point — laser':frame.indexPen?(state.indexBlocked?'Open palm to resume':'Point with one finger to write'):state.resume?'Confirm pinch on paper':!state.armed?'Open thumb and index to resume':'Not pinching — move to draw or choose a control';
+  const reported=inferredContact && state.mode==='ink'?'PINCH':gesture;
+  return{state,events,cursor:{...cursor,gesture:reported},gesture:reported,status,activeHand:state.identity!.side,commandReady:state.command.ready>=3&&(settings.guardCommands===false||state.command.armed===true)};
 }

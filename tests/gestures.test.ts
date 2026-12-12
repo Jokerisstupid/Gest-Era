@@ -24,6 +24,7 @@ function syntheticHand(pose:'open'|'point'|'peace'|'fist'|'pinch'='open',ratio?:
 const settings={...defaultGestureSettings,region:.05};
 function sequence(ratios:number[]){let state=initialEngineState();const out=[];for(let i=0;i<ratios.length;i++){const o=step({t:i*50,hands:[syntheticHand('pinch',ratios[i])]},state,settings);state=o.state;out.push(o);}return out;}
 describe('real camera regression — supplied 541-frame session',{skip:!fs.existsSync(new URL('./fixtures/user-session.json',import.meta.url))},()=>{
+  if(!fs.existsSync(new URL('./fixtures/user-session.json',import.meta.url)))return;
   const recording=JSON.parse(fs.readFileSync(new URL('./fixtures/user-session.json',import.meta.url),'utf8')) as Recording;
   it('retains real provenance and reproduces the four old pause toggles',()=>{const result=comparison(recording);assert.equal(result.evidence.frames,541);assert.equal(result.evidence.handFrames,291);assert.equal(result.before.commands.filter(e=>e.type==='pause-toggle').length,4);});
   it('emits zero pause, undo or page actions with only one recorded hand',()=>{const result=replay(recording);assert.equal(result.events.filter(e=>['pause-toggle','undo','page'].includes(e.type)).length,0);assert.equal(result.strokes.length,3);});
@@ -775,5 +776,166 @@ describe('writing on a sheet with a paired hand',()=>{
       events.push(...r.events.map(e=>e.type));state=r.state;
     }
     assert.deepEqual(events,['begin','point','end']);
+  });
+});
+
+import { trackingWindow } from '../src/engine/gesture-crop';
+import { cameraConstraints,searchWindow } from '../src/engine/camera-input';
+import { CameraTracker } from '../src/engine/vision';
+import { penClosure, type Closure } from '../src/engine/gestures/pinch';
+
+describe('paired capture to board regressions',()=>{
+  const shortcuts={locked:false,waitingForPalm:false,editing:false,thumbPages:true};
+  for(const fps of [10,12,15,20,30,60]){
+    it('decodes one turn per sweep and ignores the bounce at '+fps+' fps',()=>{
+      for(const mirror of [false,true])for(const direction of [-1,1])for(const presentation of [false,true]){
+        let state=initialEngineState(),index=1;
+        const turns:number[]=[];
+        const owner=new PresenterHands();
+        owner.pair('draw',syntheticHand(),1,0);
+        for(let i=0;i<=fps;i++){
+          const t=i*1000/fps;
+          const movement=Math.max(0,Math.min(t/300,1,(720-t)/300))*.17;
+          const h=syntheticHand('open',undefined,direction*movement*(mirror?-1:1));
+          const draw=owner.follow([h],1,t).draw;
+          assert.equal(draw,h);
+          const r=step({t,fps,hands:[h],pairedRoles:true},state,{...settings,mirror},
+            {presentation,shortcuts:{...shortcuts,pages:{index,count:3}}});
+          state=r.state;
+          for(const e of r.events){
+            assert.notEqual(e.type,'begin');
+            if(e.type==='page'){index+=e.direction;turns.push(e.direction);}
+          }
+        }
+        assert.deepEqual(turns,[direction]);
+      }
+    });
+    it('preserves confirmed pen contact around a missing sample at '+fps+' fps',()=>{
+      for(const scale of [1,.16])for(const aspect of [.5625,1.333]){
+        let state=initialEngineState();
+        const events:EngineEvent[]=[];
+        for(let i=0;i<=12;i++){
+          const t=i*1000/fps,h=syntheticHand('pinch',i===0||i>=11?.93:.14);
+          h.sourceWidth=1920;
+          h.landmarks=h.landmarks.map(p=>({...p,x:.5+(p.x-.5)*scale+i*.001,y:.5+(p.y-.5)*scale/aspect}));
+          const r=step({t,fps,aspect,hands:i===7?[]:[h],pairedRoles:true,viewport:{width:1920,height:1080}},state,settings);
+          if(i===7)assert.equal(r.events.length,0);
+          state=r.state;events.push(...r.events);
+        }
+        assert.equal(events.filter(e=>e.type==='begin').length,1);
+        assert.equal(events.filter(e=>e.type==='end').length,1);
+        assert.equal(state.mode,'hover');
+      }
+    });
+  }
+  it('splits ink after a gap and cannot carry a held UI click onto paper',()=>{
+    for(const overUI of [true,false]){
+      let state=initialEngineState();
+      const events:EngineEvent[]=[];
+      for(const t of [0,80,160,240,320,400,480,560,640]){
+        const h=syntheticHand('pinch',t?.18:.85,t>=480?.02+(t-480)/6000:0);
+        const r=step({t,fps:12,hands:t>160&&t<480?[]:[h],pairedRoles:true},state,settings,{overUI:overUI&&t===480});
+        state=r.state;events.push(...r.events);
+      }
+      const starts=events.filter(e=>e.type==='begin');
+      assert.equal(starts.length,overUI?1:2);
+      if(!overUI)assert.ok(starts[1].points.every(p=>p.t>=480));
+    }
+  });
+  it('keeps a stable wide crop and restores context for a close hand',()=>{
+    const small=syntheticHand();
+    small.landmarks=small.landmarks.map(p=>({...p,x:.5+(p.x-.5)*.14,y:.5+(p.y-.5)*.14}));
+    const roi=trackingWindow(small,1)!;
+    assert.ok(roi.size<.4);
+    assert.equal(trackingWindow(small,1,roi),roi);
+    assert.equal(trackingWindow(syntheticHand(),1,roi),undefined);
+    const tiles=new Set();
+    for(let n=1;n<=41;n++){
+      const hint={x:.01,y:.01,size:.36};
+      const r=searchWindow(roi,n,true,false,n%4===1?hint:undefined);
+      if(n%2===0)assert.equal(r,undefined);
+      if(r?.size===.4)tiles.add([r.x,r.y].join('/'));
+      assert.equal(searchWindow(roi,n,true,true,hint),roi);
+    }
+    assert.equal(tiles.size,9);
+    assert.deepEqual(cameraConstraints({width:1920,height:1080},{width:{max:960},height:{max:540},frameRate:{max:15}}),
+      {width:{ideal:960},height:{ideal:540},frameRate:{ideal:15}});
+  });
+  it('does not claim an ambiguous fingertip overlap or an open pose as pen contact',()=>{
+    let closure:Closure|undefined;
+    for(const [i,ratio] of [.95,.5,.5,.5,.5,.5,.5,.5,.5].entries()){
+      const hand=syntheticHand('pinch',ratio);
+      hand.worldLandmarks=structuredClone(hand.landmarks);
+      closure=penClosure(closure,hand,extractFeatures(hand)!,1,i*84);
+      assert.ok(!closure?.active);
+    }
+  });
+  it('requires an open reference and sustained convergence for marginal contact',()=>{
+    const hand=syntheticHand('pinch',.48);
+    hand.landmarks[8]={x:.4,y:.49,z:0};
+    hand.landmarks[4]={x:.4,y:.595,z:0};
+    hand.worldLandmarks=structuredClone(hand.landmarks);
+    const pose=extractFeatures(hand)!;
+    assert.equal(penClosure(undefined,hand,pose,1,100),undefined);
+    const open=syntheticHand();
+    open.worldLandmarks=structuredClone(open.landmarks);
+    let s=penClosure(undefined,open,extractFeatures(open)!,1,0);
+    assert.ok(s);
+    for(const t of [80,160,240]){
+      s=penClosure(s,hand,pose,1,t);
+      assert.equal(s?.active,t===240);
+    }
+    assert.equal(penClosure(s,open,extractFeatures(open)!,1,320)?.active,false);
+  });
+  it('keeps a still open-palm hold through one blank sample only',()=>{
+    const steady=new SteadyPalm();
+    for(let t=0;t<900;t+=100)assert.equal(steady.observe(t===400?[]:[syntheticHand()],1,t),undefined);
+    assert.ok(steady.observe([syntheticHand()],1,900));
+  });
+  it('does not silently hand a pen to a previously visible rival after a crop',()=>{
+    const owner=new PresenterHands(),writer=syntheticHand(),other=syntheticHand('open',undefined,.17);
+    owner.pair('draw',writer,1,0);
+    owner.follow([writer,other],1,60);
+    owner.follow([writer],1,110);
+    assert.equal(owner.follow([other],1,240).draw,undefined);
+  });
+  it('starts capture, maps an inverted ROI, recovers the backend and closes the stream with fake devices',async()=>{
+    const saved=['navigator','document','requestAnimationFrame','cancelAnimationFrame'].map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)] as const);
+    let stopped=0,closed=0,frame:VideoFrameRequestCallback|undefined;
+    const results:Hand[][]=[],errors:string[]=[],modes:boolean[]=[];
+    const track={stop(){stopped++},getSettings:()=>({deviceId:'fake'})};
+    const stream={getVideoTracks:()=>[track],getTracks:()=>[track]};
+    const video={videoWidth:960,videoHeight:540,readyState:4,paused:false,play:async()=>{},pause(){},
+      requestVideoFrameCallback(f:VideoFrameRequestCallback){frame=f;return 1;},cancelVideoFrameCallback(){}};
+    const ctx={drawImage(){},getImageData:()=>({data:new Uint8ClampedArray(16*12*4).fill(128)}),setTransform(){},resetTransform(){},putImageData(){}};
+    const fake={navigator:{userAgent:'Test',mediaDevices:{getUserMedia:async()=>stream}},
+      document:{createElement:()=>({getContext:()=>ctx})},requestAnimationFrame:()=>1,cancelAnimationFrame:()=>{}};
+    for(const [k,value] of Object.entries(fake))Object.defineProperty(globalThis,k,{configurable:true,value});
+    const tracker=new CameraTracker(video as unknown as HTMLVideoElement,h=>results.push(h),e=>errors.push(e),()=>{},
+      async(_,compatible=false)=>{
+        modes.push(compatible);
+        return {mode:'test',close(){closed++},async infer(){
+          if(!compatible)throw Error('simulated worker loss');
+          return {hands:[syntheticHand()],inference:1};
+        }};
+      });
+    try{
+      tracker.flipY=true;
+      await tracker.start();
+      for(const n of [1,2]){
+        tracker.region={x:.1,y:.2,size:.5};
+        frame!(n,{mediaTime:n/30,presentedFrames:n} as VideoFrameCallbackMetadata);
+        await new Promise(resolve=>setTimeout(resolve,15));
+      }
+      assert.deepEqual(errors,[]);
+      assert.deepEqual(modes,[false,true]);
+      assert.equal(results.length,1);
+      assert.equal(results[0][0].landmarks[0].x,.35);
+      assert.equal(results[0][0].sourceWidth,960);
+    }finally{
+      tracker.stop();
+      for(const [key,desc] of saved)if(desc)Object.defineProperty(globalThis,key,desc);else Reflect.deleteProperty(globalThis,key);
+    }
+    assert.equal(stopped,1);assert.equal(closed,2);
   });
 });

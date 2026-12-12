@@ -7,7 +7,7 @@ import { LatestFrame } from './latest-frame';
 import { FrameGate } from './frameGate';
 import { acquireCamera } from './camera-request';
 import { watchCameraFrames } from './camera-frames';
-import { recoveryRegion,sourceRect,CameraBudget,cameraInputPlan,inputSize,liftCameraShadows,meterHandLight } from './camera-input';
+import { cameraConstraints,searchWindow,sourceRect,CameraBudget,cameraInputPlan,inputSize,liftCameraShadows,meterHandLight } from './camera-input';
 
 export type TrackedHand=Hand;
 export interface CaptureMetrics {
@@ -56,7 +56,8 @@ export class CameraTracker {
     private video:HTMLVideoElement,
     private onFrame:(hands:Hand[],metrics:CaptureMetrics)=>void,
     private onError:(message:string)=>void,
-    private onRecover:()=>void=()=>{}
+    private onRecover:()=>void=()=>{},
+    private createBackend:typeof createVisionBackend=createVisionBackend
   ) {}
 
   private fail(error:unknown) {
@@ -70,7 +71,7 @@ export class CameraTracker {
   }
 
   private async loadBackend(compatible:boolean) {
-    const pending=createVisionBackend(model,compatible);
+    const pending=this.createBackend(model,compatible);
     try {
       const backend=await deadline(pending,25000,'Hand tracking took too long to load. Restart on a stable connection.');
       if(this.stopped) backend.close();
@@ -96,7 +97,7 @@ export class CameraTracker {
     const apple=isAppleMobile();
     const {width,height}=captureSize(enabled,apple,apple||/Android/.test(navigator.userAgent));
     try{
-      await track.applyConstraints({width:{ideal:width},height:{ideal:height},frameRate:{ideal:30}});
+      await track.applyConstraints(cameraConstraints({width,height},track.getCapabilities?.()));
       return !this.stopped && this.stream?.getVideoTracks()[0]===track;
     }catch{return false;}
   }
@@ -154,6 +155,8 @@ export class CameraTracker {
     }:undefined;
 
     let captureFPS=0;
+    let lastRegion:CameraRegion|undefined;
+    let detailSamples=0,requestedDetail=false;
     const queue=new LatestFrame(async t=>{
       if(this.gate.busy||this.stopped)return;
       const width=this.video.videoWidth,height=this.video.videoHeight;
@@ -176,13 +179,15 @@ export class CameraTracker {
         const hint=searching && (!this.region || misses>=4)?motion.focus(t,misses):undefined;
         // Widen the last known region first, then alternate local motion,
         // deterministic tiles and the whole image. Never queue two passes.
-        const retryLast=this.trackingMissing && misses%4===3 && this.region;
-        const region=!cropContext?undefined:hint??(retryLast || (
-          this.trackingMissing&&misses===1&&plan.region&&!this.fixedRegion
-            ?recoveryRegion(plan.region,1):plan.region));
+        const region=cropContext?searchWindow(this.region,misses,searching,this.fixedRegion,hint):undefined;
+        if(misses && region!==lastRegion){
+          // A previous tile's light curve is not a property of the next tile.
+          lightCurve=undefined;lastLight=-Infinity;
+        }
+        lastRegion=region;
         if(t-lastLight>(misses?160:300) && ctx) {
           try {
-            const roi=sourceRect(this.meterRegion??region,width,height,flipY);
+            const roi=sourceRect(misses?region:this.meterRegion??region,width,height,flipY);
             ctx.drawImage(this.video,roi.x,roi.y,roi.w,roi.h,0,0,16,12);
             const light=meterHandLight(ctx.getImageData(0,0,16,12).data);
             lowLight=light.lowLight;
@@ -222,6 +227,19 @@ export class CameraTracker {
         return {...result,backend:backend.mode,pipeline:performance.now()-start};
       },result=>{
         budget.observe(result.pipeline,t);
+        // A sustained small palm warrants more physical capture detail
+        // only if the track exposes a higher mode. Keep inference capped.
+        const palm=result.hands.length===1 && palmOf(result.hands[0],aspect,t);
+        detailSamples=palm && palm.size*width<42 && !misses?detailSamples+1:0;
+        if(this.wide && !requestedDetail && detailSamples>=8 && width<1600 && track.applyConstraints){
+          requestedDetail=true;
+          try{
+            const caps=track.getCapabilities?.();
+            if((caps?.width?.max??0)>width*1.2){
+              void track.applyConstraints(cameraConstraints({width:1920,height:1080},caps)).catch(()=>{});
+            }
+          }catch{/* Keep the current capture mode if capabilities are unavailable. */}
+        }
         this.onFrame(result.hands,{t,fps:frameRate(processed,t),captureFPS,inference:result.inference,
           pipeline:result.pipeline,backend:result.backend,lowLight,glare,width,height,aspect,inputMirrored:false,cameraId});
         misses=this.trackingMissing||!result.hands.length?misses+1:0;

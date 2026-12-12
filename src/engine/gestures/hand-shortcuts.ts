@@ -47,6 +47,9 @@ export class SteadyPalm {
     const hand=hands.length===1?hands[0]:undefined;
     const p=hand&&palmOf(hand,aspect,t);
     const distanceTo=(a:Palm,b:Palm)=>Math.hypot(a.x-b.x,(a.y-b.y)*aspect);
+    // A missed camera sample does not count as progress and need not
+    // restart a nearly complete hold. A rival or changed pose still does.
+    if(!hands.length && this.last && t-this.last.t<=200)return;
     if(!hand || !p || p.score<.70 || p.x<.09 || p.x>.91 || p.y>.79 ||
        hand.landmarks[0].y<=hand.landmarks[9].y ||
        palmPose(hand,aspect)!=='OPEN_PALM' || (extractFeatures(hand,undefined,aspect)?.pinch??0)<.62 ||

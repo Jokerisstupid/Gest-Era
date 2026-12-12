@@ -28,7 +28,7 @@ export function shortcutPose(hand:Hand,features:Features,aspect:number,mirror:bo
 }
 
 interface PalmSample { x:number; y:number; t:number }
-export interface PageSwipe { samples:PalmSample[]; fired:boolean; releaseSince?:number; rest?:PalmSample; origin?:PalmSample }
+export interface PageSwipe { samples:PalmSample[]; fired:boolean; releaseSince?:number; rest?:PalmSample; origin?:PalmSample; extreme?:PalmSample }
 
 export function pageSwipeStep(previous:PageSwipe|undefined,hand:Hand,t:number,aspect:number,mirror:boolean,pages?:ShortcutContext['pages']){
 
@@ -44,7 +44,22 @@ export function pageSwipeStep(previous:PageSwipe|undefined,hand:Hand,t:number,as
     const returned=origin && Math.hypot(x-origin.x,y-origin.y)<.035;
     // A deliberate pause at either end arms the reverse sweep. A quick return stays latched.
     const atEnd=pages && (pages.index===0 || pages.index===pages.count-1);
-    if(t-rest.t<(returned?230:atEnd?420:850))return {state:{samples:[{x,y,t}],rest,origin,fired:true}};
+    // After crossing the origin, sustained movement beyond the start
+    // is an intentional reverse. A bounce back to the origin stays latched.
+    const end=previous.extreme??last;
+    const travel=end && origin?end.x-origin.x:0;
+    const extreme=end && travel*(x-end.x)<=0?end:{x,y,t};
+    const reversed=origin && end && last && t-last.t<=210 && Math.abs(travel)>.03 &&
+      (last.x-origin.x)*Math.sign(travel)<-.035 &&
+      (x-origin.x)*Math.sign(travel)<-Math.max(.05,Math.abs(travel)*.75) &&
+      Math.abs(y-origin.y)<.08 && t-end.t>=150 && t-end.t<=600;
+    if(reversed && pages){
+      const direction=(mirror?travel:-travel)>0?1 as const:-1 as const;
+      if(pages.index+direction>=0 && pages.index+direction<pages.count){
+        return {direction,state:{samples:[{x,y,t}],origin:end,extreme:{x,y,t},fired:true}};
+      }
+    }
+    if(t-rest.t<(returned?230:atEnd?360:650))return {state:{samples:[{x,y,t}],rest,origin,extreme,fired:true}};
     return {state:{samples:[{x,y,t}],fired:false}};
   }
   const samples=(previous?.samples??[]).filter(p=>t-p.t<=650);
@@ -76,7 +91,7 @@ export function pageSwipeStep(previous:PageSwipe|undefined,hand:Hand,t:number,as
       return {state};
     }
     state.fired=true;
-    state.origin=p;
+    state.origin=p;state.extreme={x,y,t};
     return {state,direction};
   }
   return {state};

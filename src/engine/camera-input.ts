@@ -90,3 +90,30 @@ export function sourceRect(region:CameraRegion|undefined,width:number,height:num
   const {x,y,size}=region??{x:0,y:0,size:1};
   return {x:x*width,y:(flipY?1-y-size:y)*height,w:size*width,h:size*height};
 }
+
+// The source camera can have a smaller native mode than the requested one.
+// Keep ideal constraints so a driver can negotiate a supported aspect ratio.
+export function cameraConstraints(size:{width:number;height:number},caps?:MediaTrackCapabilities){
+  const width=Math.min(size.width,caps?.width?.max||Infinity);
+  const height=Math.min(size.height,caps?.height?.max||Infinity);
+  return {width:{ideal:width},height:{ideal:height},
+    frameRate:{ideal:Math.min(30,caps?.frameRate?.max||Infinity)}};
+}
+
+// Search and tracking use different schedules. A stale tracking window must
+// never override every detail tile. One inference per observed camera frame.
+export function searchWindow(region:CameraRegion|undefined,misses:number,searching:boolean,
+    fixed:boolean,hint?:CameraRegion){
+  if(fixed || !misses)return region;
+  if(!searching)return misses===1?region:undefined;
+  if(region && misses===1)return recoveryRegion(region,1);
+  if(misses%2===0)return;
+  if(region && misses===3)return recoveryRegion(region,3);
+  if(hint && misses%8===5)return hint;
+  if(region && misses%8===7)return region;
+  // Every group of eight contains two independent grid passes. Start
+  // with the center and then cover all corners even in a moving room.
+  const gridIndex=Math.floor(misses/8)*2+(misses%8===3?1:0);
+  if(misses<9)return cameraInputPlan(undefined,misses,false,true).region;
+  return detailTile(13+2*(gridIndex-2));
+}

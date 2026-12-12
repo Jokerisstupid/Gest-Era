@@ -36,7 +36,7 @@ export interface ContactAnchor {x:number;y:number;cx:number;cy:number;t:number}
 // flexion from the thumb/index midpoint. Suppress only *relative* noise,
 // so moving the whole hand does not add another frame of pen lag.
 export function contactAnchor(hand:Hand,point:{x:number;y:number},aspect:number,palm:number,
-  t:number,previous:ContactAnchor|undefined,preset:Smoothness):ContactAnchor {
+  t:number,previous:ContactAnchor|undefined,preset:Smoothness,inferred=false):ContactAnchor {
   let cx=0,cy=0;
   for(const id of [0,5,9,13,17]){
     cx+=hand.landmarks[id].x/5;cy+=hand.landmarks[id].y/5;
@@ -49,7 +49,11 @@ export function contactAnchor(hand:Hand,point:{x:number;y:number},aspect:number,
   const pixels=palm*(hand.sourceWidth??960);
   const band=palm*(pixels<55?.10:.068)*(preset==='fast'?.7:preset==='precise'?1.25:1);
   const movement=Math.max(0,Math.min(1,(residual-band)/Math.max(.0001,band*2)));
-  const gain=1-Math.exp(-(t-previous.t)*(.004+movement*.038));
+  // With inferred contact, changing tip separation can move the apparent
+  // tip by a large fraction of a palm. Keep the measured hand translation
+  // and limit only the rate at which that uncertain offset can change.
+  const rate=inferred && pixels<80?.004+movement*.003:.004+movement*.038;
+  const gain=1-Math.exp(-(t-previous.t)*rate);
   return {x:predictedX+dx*gain,y:predictedY+dy*gain,cx,cy,t};
 }
 

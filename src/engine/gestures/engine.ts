@@ -85,10 +85,11 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
   }
   if(!hand){
     end('hand lost',true);reset();
-    // Keep only the open reference through a short blank. Contact
-    // evidence must be collected again before any new ink is emitted.
+    // Bridge a brief missed observation without adding a vote. Longer
+    // gaps and interrupted strokes keep only the open reference.
     if(mayResume && previous.closure && frame.t-previous.closure.t<=700){
-      state.closure={...previous.closure,count:0,active:false};
+      const recent=frame.t-previous.closure.t<200 && previous.mode==='hover' && !previous.closure.active;
+      state.closure=recent?previous.closure:{...previous.closure,count:0,active:false};
     }
     state.resume=recover?{...recover,count:0,first:undefined}:undefined;
     state.armed=previous.armed&&!previous.pinching;
@@ -148,6 +149,11 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
       const keepArmed=state.armed && !state.pinching && state.mode==='hover' &&
         !held.state.latched && !policy.locked && !policy.waitingForPalm;
       end('board shortcut',true);reset();state.armed=keepArmed;
+      // A single pinky misclassification should not erase the user's
+      // open-hand measurement. Never carry contact through a shortcut.
+      if(keepArmed && previous.closure && !reserved && !held.action){
+        state.closure={...previous.closure,count:0,active:false};
+      }
       state.features=features;state.tracking=tracking;state.shortcut=held.state;
       if(held.action==='lock')events.push({type:'toggle-lock'});
       else if(held.action)events.push({type:'page',direction:held.action==='next'?1:-1});
@@ -160,9 +166,10 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
   const ratio=features.pinch,margin=clamp(settings.region,.03,.32);
   const pointing=frame.indexPen && features.gesture==='POINT';
   const raw=pointing?hand.landmarks[8]:cursorAnchor(hand,ratio,settings.calibration,frame.mobile);
-  state.contact=frame.pairedRoles && !second && !frame.indexPen && ratio<limits.exit &&
-    features.gesture!=='FIST' && (state.pinching || ratio<limits.enter)
-    ?contactAnchor(hand,raw,frame.aspect??1,tracking.palm,frame.t,state.contact,settings.smoothness)
+  const trackingContact=!!state.closure?.active && ratio<.68 && !!context.allowDot;
+  state.contact=frame.pairedRoles && !second && !frame.indexPen && features.gesture!=='FIST' &&
+    (trackingContact || (ratio<limits.exit && (state.pinching || ratio<limits.enter)))
+    ?contactAnchor(hand,raw,frame.aspect??1,tracking.palm,frame.t,state.contact,settings.smoothness,trackingContact)
     :undefined;
   const anchor=state.contact??raw;
   const reach=frame.reach?reachBounds(frame.reach,frame.aspect??1,width/height):undefined;
@@ -188,6 +195,9 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
     return frame.paper?paperAxis(y,frame.paper.top,frame.paper.bottom):y;
   };
   const x=mapX(settings.mirror?1-anchor.x:anchor.x),y=mapY(anchor.y);
+  let measuredClosure=frame.pairedRoles && context.allowDot && state.armed && !frame.indexPen &&
+    !settings.calibration && !context.dialog && !context.paused && !second && !presentation && !state.pageSwipe?.fired?
+    penClosure(state.closure,hand,features,frame.aspect??1,frame.t):undefined;
   if(state.heldThroughLoss && previousIdentity) {
     const wrist=hand.landmarks[0], tip=hand.landmarks[8];
     const moved=Math.hypot(wrist.x-previousIdentity.wrist.x,(wrist.y-previousIdentity.wrist.y)*(frame.aspect??1));
@@ -195,10 +205,11 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
     const prior=previous.ring.at(-1);
     const brokenPath=frame.pairedRoles && prior &&
       Math.hypot((x-prior.x)*width,(y-prior.y)*height)>Math.min(width,height)*.105;
-    if(brokenPath || frame.t-previousIdentity.t>lossGrace || moved>Math.min(.07,tracking.palm*1.15) || jumped || (frame.indexPen?!pointing:ratio>=limits.exit) || features.gesture==='FIST') {
+    if(brokenPath || frame.t-previousIdentity.t>lossGrace || moved>Math.min(.07,tracking.palm*1.15) || jumped || (frame.indexPen?!pointing:ratio>=limits.exit && !(state.closure?.active && measuredClosure?.active)) || features.gesture==='FIST') {
       end('hand returned in a different position or pose',true);
       state.resume=recover;state.ring=[];state.candidate=undefined;
       if(state.closure)state.closure={...state.closure,count:0,active:false};
+      measuredClosure=state.closure;
       state.pinching=false;state.closeFrames=0;state.closeSince=undefined;state.releaseFrames=0;
       state.fx=state.fy=undefined;state.contact=undefined;
       state.armed=false;
@@ -239,7 +250,7 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
   // An active stroke can briefly leave the sheet for blank gutter space.
   // Do not emit ink there. Never carry a pressed pen through a control,
   // a dialog, a long excursion or a return at a distant point.
-  if(frame.pairedRoles && frame.paper && state.mode==='ink' && (frame.indexPen?pointing:state.pinching) &&
+  if(frame.pairedRoles && frame.paper && state.mode==='ink' && (frame.indexPen?pointing:state.pinching || measuredClosure?.active) &&
       !context.paused && !context.dialog && !context.overUI && !second){
     const last=priorRing.at(-1);
     const near=last && Math.hypot((last.x-point.x)*width,(last.y-point.y)*height)<75*unit;
@@ -275,9 +286,8 @@ export function step(frame:Frame,previous:EngineState,settings:GestureSettings,c
     }
   }
 
-  const penEligible=frame.pairedRoles && context.allowDot && state.armed && !frame.indexPen &&
-    !settings.calibration && !blocked && !second && !presentation && !state.pageSwipe?.fired;
-  state.closure=penEligible?penClosure(state.closure,hand,features,frame.aspect??1,frame.t):undefined;
+  state.closure=state.armed && !context.overUI?measuredClosure:undefined;
+  if(blocked && state.closure)state.closure={...state.closure,count:0,active:false};
   const firstClosure=state.closure?.active?state.ring.find(p=>p.t>=state.closure!.since):undefined;
   const inferredContact=state.closure?.active===true && (state.mode==='ink' ||
     (!!firstClosure && Math.hypot((point.x-firstClosure.x)*width,(point.y-firstClosure.y)*height)>6*unit));

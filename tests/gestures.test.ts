@@ -939,3 +939,111 @@ describe('paired capture to board regressions',()=>{
     assert.equal(stopped,1);assert.equal(closed,2);
   });
 });
+
+import { cameraHand, DetailDetector, detailWindow } from '../src/engine/camera-cascade';
+
+describe('independent camera views and presenter history',()=>{
+  it('reverses the scene reflection in image and world space before pairing or swiping',()=>{
+    const h=syntheticHand('open',undefined,.15);
+    h.worldLandmarks=structuredClone(h.landmarks);
+    const reflected=cameraHand(h);
+    assert.equal(reflected.side,'Left');
+    assert.equal(reflected.worldLandmarks![5].x,-h.landmarks[5].x);
+    const restored=cameraHand(reflected);
+    assert.ok(restored.landmarks.every((p,i)=>Math.abs(p.x-h.landmarks[i].x)<1e-8));
+    assert.deepEqual(restored.worldLandmarks,h.worldLandmarks);
+    assert.equal(restored.side,h.side);
+    assert.equal(cameraHand({...h,side:'Unknown'}).side,'Unknown');
+    const edge={x:.97,y:.05,size:.03,t:100};
+    assert.deepEqual(detailWindow(edge,.56,180),{size:.4,x:.6,y:0});
+    assert.equal(detailWindow(edge,1,1850),undefined);
+    assert.equal(detailWindow(edge,1,50),undefined);
+  });
+  it('loads the detail model once, limits slow retries and releases late initializations',async()=>{
+    const detail=new DetailDetector(),late=new DetailDetector();
+    let created=0,closed=0;
+    const create=async()=>{created++;return {mode:'CPU',close(){closed++;},infer:async()=>({hands:[],inference:89})}};
+    detail.start(create);detail.start(create);
+    late.start(create);late.close();
+    await Promise.resolve();
+    assert.equal(created,2);assert.equal(closed,1);
+    await detail.infer({} as HTMLCanvasElement,120);
+    assert.equal(detail.ready(200),false);
+    assert.equal(detail.ready(390),true);
+    detail.close();detail.close();
+    assert.equal(closed,2);assert.equal(detail.ready(500),false);
+  });
+  it('damps relative tip noise on small inferred strokes without delaying palm translation',()=>{
+    const hand=syntheticHand('pinch',.22);
+    const start=contactAnchor(hand,{x:.4,y:.4},1,.05,0,undefined,'balanced');
+    const ordinary=contactAnchor(hand,{x:.42,y:.4},1,.05,83,start,'balanced');
+    const inferred=contactAnchor(hand,{x:.42,y:.4},1,.05,83,start,'balanced',true);
+    assert.ok(inferred.x>.4 && inferred.x<ordinary.x);
+    const moved=contactAnchor(syntheticHand('pinch',.22,.08),{x:.48,y:.4},1,.05,83,start,'balanced',true);
+    assert.ok(Math.abs(moved.x-.48)<1e-8);
+  });
+  it('accumulates only measured contact across a blank, then releases on a real opening',()=>{
+    const open=syntheticHand();
+    open.worldLandmarks=structuredClone(open.landmarks);
+    let state=initialEngineState();
+    const events:EngineEvent[]=[];
+    for(const t of [0,80,160,240,320,400,480]){
+      const hand=syntheticHand('pinch',.48,t/8000);
+      hand.landmarks[8]={x:.4+t/8000,y:.49,z:0};
+      hand.landmarks[4]={x:.4+t/8000,y:.595,z:0};
+      hand.worldLandmarks=structuredClone(hand.landmarks);
+      const hands=t===160?[]:[t===0 || t===480?open:hand];
+      const output=step({t,hands,fps:12,pairedRoles:true},state,settings,{allowDot:true});
+      state=output.state;
+      if(t<=240)assert.ok(!output.events.some(e=>e.type==='begin'||e.type==='point'));
+      events.push(...output.events);
+    }
+    assert.deepEqual(events.map(e=>e.type),['begin','point','end']);
+  });
+  it('keeps a return provisional and rejects a nearby rival on the third observation',()=>{
+    for(const far of [true,false]){
+      const owner=new PresenterHands();
+      const raised=syntheticHand('open',undefined,-.25);
+      owner.pair('draw',raised,1,0);
+      for(const t of [1200,1280])assert.equal(owner.follow([raised],1,t).draw,undefined);
+      const rival=syntheticHand('open',undefined,far?.32:-.19,'Left');
+      const result=owner.follow([rival,raised],1,1360);
+      assert.equal(result.draw,far?raised:undefined);
+      assert.equal(result.command,undefined);
+    }
+  });
+  it('does not transfer an open reference into UI, calibration, or a different hand',()=>{
+    for(const guard of ['ui','calibration','second','paused','dialog']){
+      let state=initialEngineState();
+      for(const t of [0,80,160,240,320]){
+        const h=syntheticHand('open',undefined,t/12000);
+        if(t){
+          h.landmarks[8]={x:.4+t/12000,y:.49,z:0};
+          h.landmarks[4]={x:.4+t/12000,y:.595,z:0};
+        }
+        h.worldLandmarks=structuredClone(h.landmarks);
+        const hands=guard==='second'?[h,syntheticHand('open',undefined,.27,'Left')]:[h];
+        const profile=calibrate(Array(32).fill(1.2),Array(32).fill(.22),1).profile;
+        const output=step({t,hands,pairedRoles:true},state,guard==='calibration'?{...settings,calibration:profile}:settings,
+          {allowDot:true,overUI:guard==='ui',paused:guard==='paused',dialog:guard==='dialog'});
+        assert.equal(output.state.closure,undefined);
+        assert.ok(!output.events.some(e=>e.type==='begin'));
+        state=output.state;
+      }
+    }
+  });
+  it('retains the actual presenter through the recorded two-hand re-entry without auto-pairing again',
+    {skip:!fs.existsSync(new URL('./fixtures/session-v03-2.json',import.meta.url))},()=>{
+      const {frames}=JSON.parse(fs.readFileSync(new URL('./fixtures/session-v03-2.json',import.meta.url),'utf8')) as Recording;
+      const owner=new PresenterHands();
+      let matches=0;
+      for(const [index,{hands,t,aspect=1}] of frames.entries()){
+        if(!matches && hands.length===1)owner.pair('draw',hands[0],aspect,t);
+        const h=owner.follow(hands,aspect,t).draw;
+        if(h)matches++;
+        if(index===578 || index===579)assert.equal(h,undefined);
+        if(index>=580 && index<=707)assert.equal(h?.side,'Right');
+      }
+      assert.ok(matches>=644);
+    });
+});

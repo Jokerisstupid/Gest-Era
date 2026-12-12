@@ -167,6 +167,7 @@ export default function CameraPanel({onIndexPen,pageIndex,pageCount,drill,onReco
         else if(open)pair(open);
       }else steady.current.reset();
       const active=owned.draw && !selecting.current?[owned.draw,...(owned.command?[owned.command]:[])]:[];
+      tracker.presenter=!selecting.current && !owner.current.hasCommand?owner.current.lastDrawingPalm:undefined;
       tracker.trackingMissing=owner.current.paired&&!owned.draw;
       tracker.scanDetail=tracker.trackingMissing||(selecting.current==='draw'&&!focusRegion.current);
       tracker.fixedRegion=selecting.current==='draw'&&!!focusRegion.current;

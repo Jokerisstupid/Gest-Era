@@ -25,7 +25,8 @@ export function observePinch(previous:PinchState,pose:Features,limits:{enter:num
 // converging tips in world space, visible image closure and repeated evidence.
 // This second path is for pen strokes only, never clicks or commands.
 export interface Closure {
-  open:number; openedAt:number; t:number; count:number; since:number; active:boolean;
+  extension:number; aperture:number;
+  samples?:{t:number;curled:boolean}[]; open:number; openedAt:number; t:number; count:number; since:number; active:boolean;
 }
 export function penClosure(last:Closure|undefined,hand:Hand,pose:Features,aspect:number,t:number){
   const world=hand.worldLandmarks,p=hand.landmarks;
@@ -34,17 +35,29 @@ export function penClosure(last:Closure|undefined,hand:Hand,pose:Features,aspect
   const gap=(a:number,b:number)=>Math.hypot(p[a].x-p[b].x,(p[a].y-p[b].y)*aspect);
   const projected=gap(4,8)/Math.max(.001,gap(0,9),gap(5,17));
   const ratio=pose.pinch;
+  const reach=distance(world[8],world[0])/pose.palm;
   if(ratio>.74 && projected>.68 && pose.extended.filter(Boolean).length>=2){
-    const open=last && t-last.t<180?last.open*.7+ratio*.3:ratio;
-    return {open,openedAt:t,t,count:0,since:t,active:false};
+    const smooth=(old:number|undefined,value:number)=>last && old && t-last.t<180?old*.7+value*.3:value;
+    return {open:smooth(last?.open,ratio),extension:smooth(last?.extension,reach),
+      aperture:smooth(last?.aperture,projected),openedAt:t,t,count:0,since:t,active:false};
   }
-  if(!last || t-last.t>700 || (!last.active && t-last.openedAt>5000))return;
+  if(!last || t-last.t>700 || (!last.active && t-last.openedAt>8000))return;
+  // Compare tip separation to the paired user's open hand and the distance
+  // between the bases of the two fingers. A closing index can alternate
+  // between extended and bent as the fingertips occlude one another.
   const approach=distance(world[4],world[8])/Math.max(.0001,distance(world[2],world[6]));
-  const separated=ratio>=Math.min(.68,last.open*.82) || projected>.74 || approach>1.04;
-  if(last.active && !separated)return {...last,t};
-  const close=!pose.extended.every(Boolean) && ratio<Math.min(.56,last.open*.68) && projected<.58 && approach<.86 &&
-    distance(world[8],world[0])>pose.palm*1.18 && distance(world[4],world[5])<pose.palm*.53;
-  const consecutive=t-last.t<=200 && last.count>0;
-  const count=close?(consecutive?last.count+1:1):0,since=close && consecutive?last.since:t;
-  return {...last,t,count,since,active:count>=3 && t-since>=90};
+  const thumb=distance(world[4],world[5])/pose.palm;
+  const opposed=thumb<.54 && reach>1.18 && approach<.91;
+  const compressed=reach<last.extension*.92 && projected<last.aperture*.74;
+  const close=opposed && ratio<Math.min(.62,last.open*.75) && projected<Math.min(.68,last.aperture*.88);
+  const separated=ratio>=Math.min(.68,last.open*.82) || projected>.74 || approach>1.04 || thumb>.65;
+  const fresh=t>last.t && t-last.t<=250;
+  if(last.active && fresh && !separated)return {...last,t};
+  // A blank frame contributes no votes. Evidence must span at least 90 ms
+  // and fit in a short window, with actual flexion on multiple samples.
+  const samples=fresh && !separated && last.count?(last.samples??[]).filter(s=>t-s.t<=460):[];
+  if(close)samples.push({t,curled:!pose.extended[0] || compressed});
+  const since=samples[0]?.t??t,count=samples.length;
+  const bent=samples.filter(s=>s.curled).length;
+  return {...last,t,count,samples,since,active:close && count>=3 && bent>=2 && t-since>=90};
 }

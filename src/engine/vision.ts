@@ -1,3 +1,4 @@
+import { cameraHand, detailWindow, DetailDetector, type SearchAnchor } from './camera-cascade';
 import { MotionSearch, motionWidth, motionHeight } from './camera-search';
 import { palmOf } from './gestures/presenter';
 import type { Hand } from './gestures/types';
@@ -39,6 +40,7 @@ function frameRate(samples:number[], t:number) {
 export class CameraTracker {
   region?:CameraRegion;
   meterRegion?:CameraRegion;
+  presenter?:SearchAnchor;
   trackingMissing=false;
   scanDetail=false;
   fixedRegion=false;
@@ -130,6 +132,9 @@ export class CameraTracker {
   private trackFrames(track:MediaStreamTrack, compatible:boolean, mobileCapture:boolean, deviceId?:string) {
     this.region=undefined;
     const cropped=document.createElement('canvas'), cropContext=cropped.getContext('2d',{willReadFrequently:true});
+    this.presenter=undefined;
+    const detail=new DetailDetector();
+    const patch=document.createElement('canvas'), patchContext=patch.getContext('2d');
     const captured:number[]=[], processed:number[]=[];
     const sample=document.createElement('canvas');
     sample.width=16;
@@ -177,9 +182,17 @@ export class CameraTracker {
           lastMotion=t;
         }
         const hint=searching && (!this.region || misses>=4)?motion.focus(t,misses):undefined;
-        // Widen the last known region first, then alternate local motion,
-        // deterministic tiles and the whole image. Never queue two passes.
-        const region=cropContext?searchWindow(this.region,misses,searching,this.fixedRegion,hint):undefined;
+        const search=searchWindow(this.region,misses,searching,this.fixedRegion,hint);
+        // Keep a continuous full-scene stream when paired. A second, native
+        // orientation detector only runs when the scene reports no hands.
+        const anchored=this.presenter && !this.fixedRegion;
+        const dual=!!patchContext && !this.fixedRegion && detail.available;
+        // Cooldown skips an inference, never changes the primary coordinate system.
+        const keepScene=anchored && (dual || misses<2) || dual && searching;
+        const retry=dual && detail.ready(t) && (misses<4 || !!search || misses%3===0);
+        const region=cropContext && !keepScene?search:undefined;
+        const selfie=!!cropContext && !region;
+        const detailRegion=detailWindow(this.presenter,aspect,t)??(searching?search:undefined);
         if(misses && region!==lastRegion){
           // A previous tile's light curve is not a property of the next tile.
           lightCurve=undefined;lastLight=-Infinity;
@@ -201,16 +214,19 @@ export class CameraTracker {
         }
         const backend=this.backend!;
         const edge=compatible?Math.min(plan.edge,480):plan.edge;
-        const enhance=lightCurve?misses%4!==2:!glare&&plan.enhance&&misses>=3;
+        // Preserve a consistent appearance across scene frames. Avoid
+        // alternating gamma treatments inside the VIDEO landmark cache.
+        const enhance=dual && selfie?!!lightCurve && (lowLight || glare):
+          lightCurve?misses%4!==2:!glare&&plan.enhance&&misses>=3;
         let input:HTMLVideoElement|HTMLCanvasElement=this.video;
-        if(cropContext && (flipY||region||enhance||Math.max(width,height)>edge)){
+        if(cropContext && (selfie||flipY||region||enhance||Math.max(width,height)>edge)){
           const size=region?.size??1;
           const output=inputSize(width*size,height*size,enhance?Math.min(edge,480):edge);
           if(cropped.width!==output.width || cropped.height!==output.height){
             cropped.width=output.width;cropped.height=output.height;
           }
           const src=sourceRect(region,width,height,flipY);
-          cropContext.setTransform(1,0,0,flipY?-1:1,0,flipY?output.height:0);
+          cropContext.setTransform(selfie?-1:1,0,0,flipY?-1:1,selfie?output.width:0,flipY?output.height:0);
           cropContext.drawImage(this.video,src.x,src.y,src.w,src.h,0,0,output.width,output.height);
           cropContext.resetTransform();
           if(enhance){
@@ -220,11 +236,40 @@ export class CameraTracker {
           }
           input=cropped;
         }
+        // Freeze both views on the same decoded camera frame, before either
+        // asynchronous inference. Never attach fresh pixels to an old timestamp.
+        if(retry && patchContext){
+          const src=sourceRect(detailRegion,width,height,flipY);
+          const out=inputSize(src.w,src.h,edge);
+          if(patch.width!==out.width || patch.height!==out.height){
+            patch.width=out.width;patch.height=out.height;
+          }
+          patchContext.setTransform(1,0,0,flipY?-1:1,0,flipY?out.height:0);
+          patchContext.drawImage(this.video,src.x,src.y,src.w,src.h,0,0,out.width,out.height);
+          patchContext.resetTransform();
+        }
         const result=await deadline(backend.infer(input,t),4500,'Hand tracking stopped responding.');
+        if(selfie)result.hands=result.hands.map(cameraHand);
         if(region)result.hands=result.hands.map(hand=>fullFrameHand(hand,region));
         // A malformed detection must not keep resetting the search to full frame.
         result.hands=result.hands.map(h=>({...h,sourceWidth:width})).filter(h=>palmOf(h,aspect,t));
-        return {...result,backend:backend.mode,pipeline:performance.now()-start};
+        const mobile=/Android/.test(navigator.userAgent) || mobileCapture;
+        if(!compatible && (!mobile || this.wide) && patchContext && (result.hands.length || misses>=2) && !this.stopped){
+          detail.start(()=>this.createBackend(model,false));
+        }
+        let recovered=false;
+        if(!result.hands.length && retry && !this.stopped && performance.now()-start<110){
+          try{
+            const extra=await deadline(detail.infer(patch,t),900,'Detail detector unavailable');
+            if(extra){
+              result.inference+=extra.inference;
+              result.hands=extra.hands.map(h=>({...(detailRegion?fullFrameHand(h,detailRegion):h),sourceWidth:width}))
+                .filter(h=>palmOf(h,aspect,t));
+              recovered=!!result.hands.length;
+            }
+          }catch{detail.close();}
+        }
+        return {...result,backend:backend.mode+(recovered?' + detail':''),pipeline:performance.now()-start};
       },result=>{
         budget.observe(result.pipeline,t);
         // A sustained small palm warrants more physical capture detail
@@ -259,7 +304,7 @@ export class CameraTracker {
       captureFPS=frameRate(captured,t);
       queue.push(t);
     },fingerprint);
-    this.stopFrames=()=>{queue.stop();unsubscribe();};
+    this.stopFrames=()=>{queue.stop();unsubscribe();detail.close();};
 
     this.watchdog=setInterval(()=>{
       const gap=performance.now()-lastFrame;

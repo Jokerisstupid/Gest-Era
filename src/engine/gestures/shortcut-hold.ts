@@ -51,7 +51,7 @@ export function pageSwipeStep(previous:PageSwipe|undefined,hand:Hand,t:number,as
   const state:PageSwipe={samples,fired:false};
   const wrist=hand.landmarks[0],middle=hand.landmarks[9];
   const palmSize=Math.hypot(middle.x-wrist.x,(middle.y-wrist.y)*aspect);
-  const minTravel=Math.max(.045,Math.min(.115,palmSize*.70));
+  const minTravel=Math.max(.032,Math.min(.115,palmSize*.70));
   // A moving window lets a sweep start after any length of stationary hover.
   let path=0,minY=y,maxY=y;
   for(let i=samples.length-2;i>=0;i--){
@@ -59,6 +59,8 @@ export function pageSwipeStep(previous:PageSwipe|undefined,hand:Hand,t:number,as
     path+=Math.abs(next.x-p.x);
     minY=Math.min(minY,p.y);maxY=Math.max(maxY,p.y);
     const dx=x-p.x,travel=Math.abs(dx),elapsed=t-p.t;
+    // Require three coherent observations for a short, distant sweep.
+    if(travel<.045 && (samples.length-i<3 || elapsed>480 || travel<path*.90))continue;
     const sparseSweep=samples.length-i===2 && elapsed>=100 && elapsed<=300 && travel>=minTravel*1.35;
     if((samples.length-i<3 && !sparseSweep) || elapsed<60 || travel<minTravel || travel/elapsed<minTravel/850)continue;
     if(travel<path*.77 || travel<(maxY-minY)*1.55)continue;

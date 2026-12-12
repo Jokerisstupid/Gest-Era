@@ -7,7 +7,7 @@ export function presenterRegion(hand:Hand, previous?:CameraRegion,lead={x:0,y:0}
   const span=Math.max(right-left,bottom-top);
   if(previous && span>previous.size*.20 && left+Math.min(0,lead.x)>=previous.x+.12*previous.size && right+Math.max(0,lead.x)<=previous.x+.88*previous.size &&
     top+Math.min(0,lead.y)>=previous.y+.12*previous.size && bottom+Math.max(0,lead.y)<=previous.y+.88*previous.size)return previous;
-  const size=Math.min(1,Math.max(.36,span*2.1+Math.max(Math.abs(lead.x),Math.abs(lead.y))));
+  const size=Math.min(1,Math.max(.22,span*2.25+2*Math.max(Math.abs(lead.x),Math.abs(lead.y))));
   if(size>=.98)return;
   const origin=(mid:number)=>Math.min(1-size,Math.max(0,mid-size/2));
   return {x:origin((left+right)/2+lead.x),y:origin((top+bottom)/2+lead.y),size};
@@ -15,4 +15,9 @@ export function presenterRegion(hand:Hand, previous?:CameraRegion,lead={x:0,y:0}
 export function fullFrameHand(hand:Hand, region:CameraRegion):Hand {
   return {...hand,landmarks:hand.landmarks.map(p=>({...p,x:region.x+p.x*region.size,
     y:region.y+p.y*region.size,z:p.z===undefined?undefined:p.z*region.size}))};
+}
+
+// Keep both paired hands in the same coordinate system and crop.
+export function pairRegion(first:Hand,second:Hand){
+  return presenterRegion({...first,landmarks:[...first.landmarks,...second.landmarks]});
 }

@@ -21,10 +21,10 @@ export function cameraInputPlan(region:CameraRegion|undefined,misses:number,slow
   const phase=misses%4;
   const seek=scanDetail&&misses>=2&&phase%2===1;
   const tile=searchTiles[Math.floor(Math.max(0,misses-3)/2)%searchTiles.length];
-  const detail=region??(seek?{x:tile[0],y:tile[1],size:.64}:undefined);
+  const detail=region??(seek?detailTile(misses)??{x:tile[0],y:tile[1],size:.64}:undefined);
   const useFull=!fixed&&(phase===2||(phase===0&&misses>0));
   return {
-    region:useFull?undefined:detail,
+    region:useFull?undefined:region&&!fixed&&misses>=3?recoveryRegion(region,misses):detail,
     enhance:phase===1||phase===0&&misses>0,
     edge:slow?480:misses>0?768:640
   };
@@ -44,6 +44,15 @@ export function meterHandLight(data:Uint8ClampedArray){
   const low=percentile(.10),mid=percentile(.50),high=percentile(.90);
   const lowLight=mid<68,glare=mid>194||(high>226&&low<82);
   if(!lowLight&&!glare&&high-low>=58)return {lowLight,glare};
+  // Backlit hands and a bright window can share a crop. A median-only
+  // exposure correction would darken the fingers when the window dominates.
+  if(high>226&&low<82){
+    const curve=Uint8ClampedArray.from({length:256},(_,i)=>{
+      const x=i/255;
+      return 255*(x+.40*Math.sqrt(x)*(1-x)*(1-1.65*x));
+    });
+    return {lowLight,glare,curve};
+  }
   const gamma=Math.max(.65,Math.min(1.6,Math.log(.48)/Math.log(Math.max(.01,Math.min(.99,mid/255)))));
   const contrast=Math.min(1.35,1+Math.max(0,90-(high-low))/180);
   const curve=Uint8ClampedArray.from({length:256},(_,i)=>128+(255*(i/255)**gamma-128)*contrast);
@@ -60,3 +69,24 @@ export function liftCameraShadows(data:Uint8ClampedArray,curve:Uint8ClampedArray
   }
 }
 const SHADOW_CURVE=Uint8ClampedArray.from({length:256},(_,i)=>255*(i/255)**.68);
+
+// One inference per frame. After the coarse pass, search overlapping smaller
+// windows. Keep returning to the entire image for nearby hands.
+export function detailTile(misses:number):CameraRegion|undefined {
+  if(misses<13 || misses%2===0)return;
+  const index=Math.floor((misses-13)/2)%9;
+  const cell=[4,3,5,1,7,0,2,6,8][index];
+  return {x:(cell%3)*.30,y:Math.floor(cell/3)*.30,size:.40};
+}
+
+export function recoveryRegion(region:CameraRegion,misses:number){
+  const size=Math.min(1,region.size*(misses<3?1.35:1.9));
+  const origin=(v:number)=>Math.max(0,Math.min(1-size,v+(region.size-size)/2));
+  return {x:origin(region.x),y:origin(region.y),size};
+}
+
+// Crops live in upright preview coordinates before horizontal mirroring.
+export function sourceRect(region:CameraRegion|undefined,width:number,height:number,flipY:boolean){
+  const {x,y,size}=region??{x:0,y:0,size:1};
+  return {x:x*width,y:(flipY?1-y-size:y)*height,w:size*width,h:size*height};
+}

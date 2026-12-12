@@ -1,10 +1,11 @@
+import { palmOf } from './gestures/presenter';
 import type { Hand } from './gestures/types';
 import { createVisionBackend, type VisionBackend } from './vision-backend';
 import { fullFrameHand, type CameraRegion } from './gesture-crop';
 import { FrameGate } from './frameGate';
 import { acquireCamera } from './camera-request';
 import { watchCameraFrames } from './camera-frames';
-import { CameraBudget,cameraInputPlan,inputSize,liftCameraShadows,meterHandLight } from './camera-input';
+import { sourceRect,CameraBudget,cameraInputPlan,inputSize,liftCameraShadows,meterHandLight } from './camera-input';
 
 export type TrackedHand=Hand;
 export interface CaptureMetrics {
@@ -33,6 +34,8 @@ export class CameraTracker {
   trackingMissing=false;
   scanDetail=false;
   fixedRegion=false;
+  flipY=false;
+  wide=false;
   private stream?:MediaStream;
   private backend?:VisionBackend;
   private gate=new FrameGate();
@@ -82,7 +85,9 @@ export class CameraTracker {
     try {
       if(!navigator.mediaDevices?.getUserMedia) throw Error('Open GestEra directly in your browser over HTTPS to use the camera.');
       const appleMobile=isAppleMobile();
-      const width=appleMobile?480:960,height=appleMobile?360:540;
+      const small=appleMobile||/Android/.test(navigator.userAgent);
+      const width=this.wide?1920:appleMobile?480:small?960:1280;
+      const height=this.wide?1080:appleMobile?360:small?540:720;
       const stream=await acquireCamera(navigator.mediaDevices.getUserMedia({
         video:{width:{ideal:width},height:{ideal:height},frameRate:{ideal:30},
           ...(deviceId?{deviceId:{exact:deviceId}}:{facingMode:{ideal:'user'}})},audio:false
@@ -135,11 +140,14 @@ export class CameraTracker {
       if(lastAspect && Math.abs(aspect-lastAspect)>.035){this.region=undefined;this.meterRegion=undefined;lightCurve=undefined;lastLight=-Infinity;misses=0;}
       lastAspect=aspect;
       void this.gate.run(async ()=>{
-        if(t-lastLight>(misses?200:350) && ctx) {
+        const start=performance.now();
+        const plan=cameraInputPlan(this.region,misses,budget.compact,this.scanDetail,this.fixedRegion);
+        const region=cropContext?plan.region:undefined;
+        const flipY=this.flipY&&!!cropContext;
+        if(t-lastLight>(misses?160:300) && ctx) {
           try {
-            const roi=this.meterRegion??this.region;
-            const size=roi?.size??1;
-            ctx.drawImage(this.video,(roi?.x??0)*width,(roi?.y??0)*height,width*size,height*size,0,0,16,12);
+            const roi=sourceRect(this.meterRegion??region,width,height,flipY);
+            ctx.drawImage(this.video,roi.x,roi.y,roi.w,roi.h,0,0,16,12);
             const light=meterHandLight(ctx.getImageData(0,0,16,12).data);
             lowLight=light.lowLight;
             glare=light.glare;
@@ -151,19 +159,19 @@ export class CameraTracker {
           lastLight=t;
         }
         const backend=this.backend!;
-        const start=performance.now();
-        const plan=cameraInputPlan(this.region,misses,budget.compact,this.scanDetail,this.fixedRegion);
-        const region=cropContext?plan.region:undefined;
         const edge=compatible?Math.min(plan.edge,480):plan.edge;
-        const enhance=lightCurve?misses%4!==2:plan.enhance&&misses>=3;
+        const enhance=lightCurve?misses%4!==2:!glare&&plan.enhance&&misses>=3;
         let input:HTMLVideoElement|HTMLCanvasElement=this.video;
-        if(cropContext && (region||enhance||Math.max(width,height)>edge)){
+        if(cropContext && (flipY||region||enhance||Math.max(width,height)>edge)){
           const size=region?.size??1;
           const output=inputSize(width*size,height*size,enhance?Math.min(edge,480):edge);
           if(cropped.width!==output.width || cropped.height!==output.height){
             cropped.width=output.width;cropped.height=output.height;
           }
-          cropContext.drawImage(this.video,width*(region?.x??0),height*(region?.y??0),width*size,height*size,0,0,output.width,output.height);
+          const src=sourceRect(region,width,height,flipY);
+          cropContext.setTransform(1,0,0,flipY?-1:1,0,flipY?output.height:0);
+          cropContext.drawImage(this.video,src.x,src.y,src.w,src.h,0,0,output.width,output.height);
+          cropContext.resetTransform();
           if(enhance){
             const pixels=cropContext.getImageData(0,0,output.width,output.height);
             liftCameraShadows(pixels.data,lightCurve);
@@ -173,6 +181,8 @@ export class CameraTracker {
         }
         const result=await deadline(backend.infer(input,t),4500,'Hand tracking stopped responding.');
         if(region)result.hands=result.hands.map(hand=>fullFrameHand(hand,region));
+        // A malformed detection must not keep resetting the search to full frame.
+        result.hands=result.hands.filter(h=>palmOf(h,aspect,t));
         return {...result,backend:backend.mode,pipeline:performance.now()-start};
       },result=>{
         budget.observe(result.pipeline,t);

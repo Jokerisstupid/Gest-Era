@@ -79,3 +79,56 @@ it('rejects an out-and-back diagonal during lasso practice',()=>{
   for(const n of [.4,.5,.4,.3])motion.accepts('lasso',{type:'point',point:point(n,n),erase:false},false);
   assert.equal(motion.accepts('lasso',{type:'end',reason:'pinch released'},false),false);
 });
+
+import { cameraInputPlan, meterHandLight, sourceRect } from '../src/engine/camera-input';
+import { pairRegion, presenterRegion } from '../src/engine/gesture-crop';
+import { pageSwipeStep, type PageSwipe } from '../src/engine/gestures/shortcut-hold';
+import type { Hand as CameraHand } from '../src/engine/gestures/types';
+
+describe('wide classroom camera',()=>{
+  const palm=(x:number):CameraHand=>({side:'Right',score:.98,
+    landmarks:Array.from({length:21},(_,i)=>({x:x+(i%5)*.005,y:i===0?.5:.45}))});
+  it('flips the source crop and keeps upright preview coordinates',()=>{
+    const r={x:.2,y:.125,size:.25};
+    assert.deepEqual(sourceRect(r,1000,800,true),{x:200,y:500,w:250,h:200});
+    assert.deepEqual(sourceRect(r,1000,800,false),{x:200,y:100,w:250,h:200});
+  });
+  it('searches all nine deep tiles, interleaving full frames at low budget',()=>{
+    const cells=new Set<string>();
+    for(let n=13;n<=29;n+=2){
+      const tile=cameraInputPlan(undefined,n,true,true).region!;
+      assert.equal(tile.size,.4);
+      cells.add([tile.x,tile.y].join(','));
+      assert.equal(cameraInputPlan(undefined,n+1,true,true).region,undefined);
+    }
+    assert.equal(cells.size,9);
+  });
+  it('expands a lost track near an edge without escaping a manual focus',()=>{
+    const r=presenterRegion(palm(.97))!;
+    assert.ok(r.size<.36);
+    const expanded=cameraInputPlan(r,3,false).region!;
+    assert.ok(expanded.size>r.size && expanded.x+expanded.size<=1);
+    assert.equal(cameraInputPlan(r,3,false,false,true).region,r);
+    const pair=pairRegion(palm(.3),palm(.52))!;
+    assert.ok(pair.x<=.3 && pair.x+pair.size>=.54);
+  });
+  it('lifts fingers in front of a dominant window without blowing highlights',()=>{
+    const pixels=Uint8ClampedArray.from({length:192*4},(_,i)=>i%4===3?255:i<180?40:242);
+    const light=meterHandLight(pixels);
+    assert.ok(light.glare && light.curve && light.curve[40]>40 && light.curve[242]<242);
+    assert.ok(light.curve.every((v,i,a)=>!i||v>=a[i-1]));
+  });
+  it('recognizes short deliberate sweeps in both directions and ignores jitter',()=>{
+    for(const mirror of [true,false])for(const sign of [1,-1]){
+      let state:PageSwipe|undefined;
+      const fired:number[]=[];
+      for(const [i,dx] of [0,.008,0,.012,.024,.036,.02,0].entries()){
+        const result=pageSwipeStep(state,palm(.4+sign*dx),i*70,.5625,mirror);
+        state=result.state;
+        if(result.direction)fired.push(result.direction);
+        if(i<5)assert.equal(fired.length,0);
+      }
+      assert.deepEqual(fired,[mirror?-sign:sign]);
+    }
+  });
+});

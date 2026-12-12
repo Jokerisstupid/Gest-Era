@@ -1,7 +1,9 @@
+import { extractFeatures, palmPose } from './features';
 import type { Hand } from './types';
 
 type Palm = { x:number; y:number; size:number; width:number; side:string; score:number; t:number };
 const recoveryMs=800;
+export const isolatedRecoveryMs=2600;
 export type HandRole = 'draw' | 'command';
 export function palmOf(hand:Hand, aspect:number, t:number):Palm | undefined {
   const p=hand.landmarks;
@@ -47,13 +49,37 @@ export function matchPalm(previous:Palm,hands:Hand[],aspect:number,t:number){
   return rankPalm(previous,hands,aspect,t).match;
 }
 
+// VIDEO can briefly report both the previous and the new position of the
+// same palm during a sweep. Never pick one of two overlapping detections.
+// Suppress a single suspect frame only when the previous scene was isolated.
+function overlappingPalms(hands:Hand[],aspect:number,t:number) {
+  if(hands.length!==2)return false;
+  const [a,b]=hands.map(h=>palmOf(h,aspect,t));
+  if(!a || !b || a.side!==b.side || Math.abs(Math.log(a.size/b.size))>.28)return false;
+  const size=Math.min(a.size,b.size);
+  return Math.hypot(a.x-b.x,(a.y-b.y)*aspect)<size*.48;
+}
+
 // Only an explicit pairing can create a presenter track.
 export class PresenterHands {
   private draw?:Palm;
   private velocity?:Velocity;
   private command?:Palm;
   private others:Palm[]=[];
-  clear(){this.velocity=undefined;this.draw=this.command=undefined;this.others=[];}
+  private conflictUntil=-Infinity;
+  private overlapAt=-Infinity;
+  private pending?:Palm;
+  private trustedSide?:string;
+  private recentMatches=0;
+  private confirmations=0;
+  get lastDrawingPalm(){return this.draw;}
+  private resetMotion(){
+    this.velocity=this.pending=undefined;
+    this.overlapAt=this.conflictUntil=-Infinity;
+    this.trustedSide=undefined;
+    this.recentMatches=this.confirmations=0;
+  }
+  clear(){this.resetMotion();this.draw=this.command=undefined;this.others=[];}
   releaseCommand(){this.command=undefined;}
   get paired(){return !!this.draw;}
   get hasCommand(){return !!this.command;}
@@ -61,22 +87,67 @@ export class PresenterHands {
     const palm=palmOf(hand,aspect,t);
     if(!palm)return false;
     if(role==='command' && (!this.draw || matchPalm(this.draw,[hand],aspect,t)))return false;
-    if(role==='draw'){this.velocity=undefined;this.command=undefined;this.others=[];}
+    if(role==='draw'){this.resetMotion();this.trustedSide=palm.side;this.command=undefined;this.others=[];}
     else this.others=this.others.filter(other=>!matchPalm(other,[hand],aspect,t));
     this[role]=palm;return true;
   }
+  // Require multiple consistent observations for an isolated hand that passed
+  // outside the narrow match gate. Never extend the gate across a crossing.
+  private confirmReturn(hands:Hand[],aspect:number,t:number){
+    const previous=this.draw;
+    const hand=hands[0];
+    const p=hands.length===1 && palmOf(hand,aspect,t);
+    const last=this.pending;
+    // One blank frame between good observations is common on low-FPS CPUs.
+    if(!hands.length && last && t-last.t<=210)return;
+    const count=this.confirmations;
+    this.pending=undefined;this.confirmations=0;
+    if(!previous || !p || this.command || this.others.length || t<this.conflictUntil ||
+       p.side!==this.trustedSide || p.score<.72 ||
+       Math.abs(Math.log(p.size/previous.size))>.36)return;
+    const dx=p.x-previous.x,dy=(p.y-previous.y)*aspect;
+    const near=Math.hypot(dx,dy)<=Math.min(.14,previous.size*1.6);
+    const v=this.velocity;
+    const along=v && dx*v.x+dy*v.y*aspect>0 &&
+      Math.hypot(dx-v.x*180,dy-v.y*180*aspect)<previous.size*1.6 &&
+      Math.hypot(dx,dy)<Math.min(.29,previous.size*4);
+    const longGap=t-previous.t>recoveryMs;
+    if(!near && (!along || longGap))return;
+    if(longGap){
+      const f=extractFeatures(hand,undefined,aspect);
+      if(!f || f.pinch<.62 || palmPose(hand,aspect)!=='OPEN_PALM' ||
+         hand.landmarks[9].y>=hand.landmarks[0].y)return;
+    }
+    this.pending=p;
+    if(!last || t-last.t>280 || t-last.t<15 ||
+       Math.hypot(p.x-last.x,(p.y-last.y)*aspect)>p.size*.95 ||
+       Math.abs(Math.log(p.size/last.size))>.23)return;
+    this.confirmations=count+1;
+    if(longGap && this.confirmations<2)return;
+    return {hand,palm:p,cost:1};
+  }
   follow(hands:Hand[],aspect:number,t:number){
-    if(!this.draw || t-this.draw.t>recoveryMs){this.clear();return {};}
+    if(!this.draw)return {};
+    const isolated=!this.command && !this.others.length && this.draw.t>=this.conflictUntil;
+    // Maintain the isolated track without emitting anything. Beyond the fast
+    // gate a raised palm has to be verified on three consecutive samples.
+    if(t-this.draw.t>(isolated?isolatedRecoveryMs:recoveryMs)){this.clear();return {};}
+    if(this.recentMatches>=3 && t-this.draw.t<=recoveryMs && !this.command && !this.others.length && t>=this.conflictUntil &&
+        t-this.overlapAt>400 && overlappingPalms(hands,aspect,t)){
+      this.overlapAt=t;this.pending=undefined;this.recentMatches=0;return {};
+    }
+    if(hands.length>1 || this.command)this.conflictUntil=t+1200;
     const candidates=rankPalm(this.draw,hands,aspect,t,recoveryMs,
       this.command||this.others.length||hands.length!==1?undefined:this.velocity);
     if(candidates.ambiguous){this.clear();return {};}
-    const draw=candidates.match;
+    const draw=candidates.match??this.confirmReturn(hands,aspect,t);
     if(this.command && t-this.command.t>recoveryMs)this.command=undefined;
     const second=this.command && rankPalm(this.command,hands,aspect,t,recoveryMs);
     if(second?.ambiguous)this.command=undefined;
     let command=second?.match;
     if(draw && draw.hand===command?.hand){this.clear();return {};}
     if(!draw){
+      if(t-this.draw.t>recoveryMs || hands.length>1)this.recentMatches=0;
       // A distorted reading at the presenter's position can fail the size/side check.
       // Do not register it as a bystander and reject the real hand on the next frame.
       const known=this.others.filter(p=>t-p.t<=recoveryMs);
@@ -84,7 +155,7 @@ export class PresenterHands {
       const updated=known.map(p=>rankPalm(p,visible,aspect,t,recoveryMs).match?.palm??p);
       for(const h of visible){
         const palm=palmOf(h,aspect,t);
-        if(!palm || updated.some(p=>matchPalm(p,[h],aspect,t)))continue;
+        if(!palm || this.pending || updated.some(p=>matchPalm(p,[h],aspect,t)))continue;
         const distance=Math.hypot(palm.x-this.draw.x,(palm.y-this.draw.y)*aspect);
         if(distance>Math.max(.14,this.draw.size*1.25))updated.push(palm);
       }
@@ -105,6 +176,11 @@ export class PresenterHands {
     const speed=Math.hypot(dx,dy*aspect)/dt;
     this.velocity=dt>=12 && dt<=160 && speed<.0028 && speed>.00012?
       {x:dx/dt,y:dy/dt}:undefined;
+    this.pending=undefined;this.confirmations=0;
+    this.recentMatches=hands.length===1?this.recentMatches+1:0;
+    // A low-confidence left/right flip while the wrist rolls should not
+    // redefine which hand may rejoin after a gap.
+    if(draw.palm.score>.9 && draw.palm.side===this.draw.side)this.trustedSide=draw.palm.side;
     this.draw=draw.palm;
     if(command)this.command=command.palm;
     return {draw:draw.hand,command:command?.hand};

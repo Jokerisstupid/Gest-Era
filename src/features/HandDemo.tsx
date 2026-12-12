@@ -1,6 +1,6 @@
 import {useEffect,useState} from 'react';
 export const drills = [
-  ['pair','Pair your writing hand','Show your whole hand. Close and open it three times, or tap its number in the preview.'],
+  ['pair','Pair your writing hand','Hold one open palm still for a second. You can also close and open it three times or tap its number.'],
   ['aim','Aim the cursor','Extend your index finger and point at the practice area.'],
   ['write','Draw a stroke','Touch thumb to index and move sideways while keeping the fingertips together.'],
   ['dot','Place a dot','Touch thumb to index briefly in one spot, then release.'],

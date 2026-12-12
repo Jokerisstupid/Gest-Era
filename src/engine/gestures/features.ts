@@ -44,3 +44,18 @@ export function extractFeatures(hand:Hand,previous?:Features,aspect=1):Features|
 }
 // A continuous geometric anchor; it never branches on pen-up / pen-down state.
 export function cursorAnchor(hand:Hand,ratio:number,profile?:PinchCalibration,mobile=false){const p=thresholds(profile,mobile),start=p.lead+.25,end=p.enter*5/6;const s=clamp((start-ratio)/(start-end)),w=s*s*(3-2*s);const tip=hand.landmarks[8],thumb=hand.landmarks[4];return{x:tip.x+(thumb.x-tip.x)*w/2,y:tip.y+(thumb.y-tip.y)*w/2};}
+
+// Pairing measures finger curl independently of the pen/pinch classifier.
+export function palmPose(hand:Hand,aspect:number){
+  const points=handGeometry(hand,aspect)?.source;
+  if(!points)return '';
+  let folded=0, open=0;
+  for(const base of [5,9,13,17]){
+    const wrist=points[0],knuckle=points[base],tip=points[base+3];
+    const reach=distance(tip,wrist)/Math.max(.00001,distance(knuckle,wrist));
+    const bend=angle(knuckle,points[base+1],points[base+2]);
+    if(bend<125 && reach<1.55)folded++;
+    if(bend>140 && reach>1.42)open++;
+  }
+  return folded>=3?'FIST':open>=3?'OPEN_PALM':'';
+}

@@ -5,12 +5,19 @@ export function presenterRegion(hand:Hand, previous?:CameraRegion,lead={x:0,y:0}
   const xs=hand.landmarks.map(p=>p.x), ys=hand.landmarks.map(p=>p.y);
   const left=Math.min(...xs),right=Math.max(...xs),top=Math.min(...ys),bottom=Math.max(...ys);
   const span=Math.max(right-left,bottom-top);
+  const motion=Math.max(Math.abs(lead.x),Math.abs(lead.y));
   if(previous && span>previous.size*.20 && left+Math.min(0,lead.x)>=previous.x+.12*previous.size && right+Math.max(0,lead.x)<=previous.x+.88*previous.size &&
     top+Math.min(0,lead.y)>=previous.y+.12*previous.size && bottom+Math.max(0,lead.y)<=previous.y+.88*previous.size)return previous;
   // A distant presenter in a high-resolution source can use a tighter
   // crop. Keep enough pixels around the fingers on low-resolution feeds.
   const minimum=Math.max(.16,Math.min(.22,212/(hand.sourceWidth||960)));
-  const size=Math.min(1,Math.max(minimum,span*2.25+2*Math.max(Math.abs(lead.x),Math.abs(lead.y))));
+  // Avoid oscillating between a tight fist and a distant open palm. Keep
+  // a stable camera coordinate system for VIDEO inference until a boundary
+  // is approaching, with extra room in the direction of fast motion.
+  const palmHeight=Math.abs(hand.landmarks[0].y-hand.landmarks[9].y);
+  const extent=Math.max(span,1.65*palmHeight);
+  const close=span>=.34;
+  const size=Math.min(1,Math.max(minimum,close?span*2.25+2*motion:Math.ceil((extent*1.85+2.5*motion)*24)/24));
   if(size>=.98)return;
   const origin=(mid:number)=>Math.min(1-size,Math.max(0,mid-size/2));
   return {x:origin((left+right)/2+lead.x),y:origin((top+bottom)/2+lead.y),size};

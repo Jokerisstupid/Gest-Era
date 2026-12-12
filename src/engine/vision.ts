@@ -1,3 +1,4 @@
+import { MotionSearch, motionWidth, motionHeight } from './camera-search';
 import { palmOf } from './gestures/presenter';
 import type { Hand } from './gestures/types';
 import { createVisionBackend, type VisionBackend } from './vision-backend';
@@ -12,6 +13,12 @@ export type TrackedHand=Hand;
 export interface CaptureMetrics {
   t:number; fps:number; captureFPS:number; inference:number; pipeline:number;
   backend:string; lowLight:boolean; glare:boolean; width:number; height:number; aspect:number; inputMirrored:false; cameraId:string;
+}
+
+export function captureSize(wide:boolean,apple:boolean,mobile:boolean){
+  if(wide)return {width:1920,height:1080};
+  if(apple)return {width:480,height:360};
+  return mobile?{width:960,height:540}:{width:1280,height:720};
 }
 
 const model='/mediapipe/hand_landmarker.task';
@@ -82,13 +89,24 @@ export class CameraTracker {
     this.video.srcObject=null;
   }
 
+  async setWide(enabled:boolean){
+    this.wide=enabled;
+    const track=this.stream?.getVideoTracks()[0];
+    if(!track?.applyConstraints)return false;
+    const apple=isAppleMobile();
+    const {width,height}=captureSize(enabled,apple,apple||/Android/.test(navigator.userAgent));
+    try{
+      await track.applyConstraints({width:{ideal:width},height:{ideal:height},frameRate:{ideal:30}});
+      return !this.stopped && this.stream?.getVideoTracks()[0]===track;
+    }catch{return false;}
+  }
+
   async start(deviceId?:string) {
     try {
       if(!navigator.mediaDevices?.getUserMedia) throw Error('Open GestEra directly in your browser over HTTPS to use the camera.');
       const appleMobile=isAppleMobile();
       const small=appleMobile||/Android/.test(navigator.userAgent);
-      const width=this.wide?1920:appleMobile?480:small?960:1280;
-      const height=this.wide?1080:appleMobile?360:small?540:720;
+      const {width,height}=captureSize(this.wide,appleMobile,small);
       const stream=await acquireCamera(navigator.mediaDevices.getUserMedia({
         video:{width:{ideal:width},height:{ideal:height},frameRate:{ideal:30},
           ...(deviceId?{deviceId:{exact:deviceId}}:{facingMode:{ideal:'user'}})},audio:false
@@ -117,7 +135,11 @@ export class CameraTracker {
     sample.height=12;
     const ctx=sample.getContext('2d',{willReadFrequently:true});
     const cameraId=track.getSettings?.().deviceId??'default';
-    const budget=new CameraBudget();
+    const budget=new CameraBudget(),motion=new MotionSearch();
+    const thumbnail=document.createElement('canvas');
+    thumbnail.width=motionWidth;thumbnail.height=motionHeight;
+    const motionContext=thumbnail.getContext('2d',{willReadFrequently:true});
+    let lastMotion=-Infinity;
     let lastFrame=performance.now(), lastLight=-Infinity, lowLight=false,glare=false,misses=0,lastAspect=0;
 
     let lightCurve:Uint8ClampedArray|undefined, holdLightingUntil=0;
@@ -137,17 +159,27 @@ export class CameraTracker {
       const width=this.video.videoWidth,height=this.video.videoHeight;
       if(!width||!height)return;
       const aspect=height/width;
-      if(lastAspect && Math.abs(aspect-lastAspect)>.035){this.region=undefined;this.meterRegion=undefined;lightCurve=undefined;lastLight=-Infinity;misses=0;}
+      if(lastAspect && Math.abs(aspect-lastAspect)>.035){motion.reset();this.region=undefined;this.meterRegion=undefined;lightCurve=undefined;lastLight=-Infinity;misses=0;}
       lastAspect=aspect;
       await this.gate.run(async ()=>{
         const start=performance.now();
         const plan=cameraInputPlan(this.region,misses,budget.compact,this.scanDetail,this.fixedRegion);
-        // On the first miss, widen immediately instead of repeating a crop
-        // that the presenter has just swept out of.
-        const region=!cropContext?undefined:
-          this.trackingMissing&&misses===1&&plan.region&&!this.fixedRegion
-            ?recoveryRegion(plan.region,1):plan.region;
         const flipY=this.flipY&&!!cropContext;
+        const searching=!this.fixedRegion && (this.scanDetail || this.trackingMissing);
+        if(searching && motionContext && t-lastMotion>=85){
+          try{
+            motionContext.drawImage(this.video,0,0,motionWidth,motionHeight);
+            motion.observe(motionContext.getImageData(0,0,motionWidth,motionHeight).data,t,flipY);
+          }catch{motion.reset();}
+          lastMotion=t;
+        }
+        const hint=searching && (!this.region || misses>=4)?motion.focus(t,misses):undefined;
+        // Widen the last known region first, then alternate local motion,
+        // deterministic tiles and the whole image. Never queue two passes.
+        const retryLast=this.trackingMissing && misses%4===3 && this.region;
+        const region=!cropContext?undefined:hint??(retryLast || (
+          this.trackingMissing&&misses===1&&plan.region&&!this.fixedRegion
+            ?recoveryRegion(plan.region,1):plan.region));
         if(t-lastLight>(misses?160:300) && ctx) {
           try {
             const roi=sourceRect(this.meterRegion??region,width,height,flipY);

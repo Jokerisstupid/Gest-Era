@@ -1,4 +1,4 @@
-import { angle, distance, extractFeatures, handGeometry } from './features';
+import { extractFeatures, palmPose } from './features';
 import { matchPalm, palmOf } from './presenter';
 import type { Features, Hand } from './types';
 
@@ -32,19 +32,38 @@ export class NumberPairing {
   }
 }
 
-// Pairing measures finger curl independently of the pen/pinch classifier.
-export function palmPose(hand:Hand,aspect:number){
-  const points=handGeometry(hand,aspect)?.source;
-  if(!points)return '';
-  let folded=0, open=0;
-  for(const base of [5,9,13,17]){
-    const wrist=points[0],knuckle=points[base],tip=points[base+3];
-    const reach=distance(tip,wrist)/Math.max(.00001,distance(knuckle,wrist));
-    const bend=angle(knuckle,points[base+1],points[base+2]);
-    if(bend<125 && reach<1.55)folded++;
-    if(bend>140 && reach>1.42)open++;
+export { palmPose } from './features';
+
+// A raised, still palm is an intentional alternative to cycling a fist.
+// It must stay alone, in view, with the thumb and index separated. Rejoining
+// a session also requires agreement with the last known presenter.
+export class SteadyPalm {
+  private start?:Palm;
+  private last?:Palm;
+  private count=0;
+  progress=0;
+  reset(){this.start=this.last=undefined;this.count=this.progress=0;}
+  observe(hands:Hand[],aspect:number,t:number,returning?:Palm){
+    const hand=hands.length===1?hands[0]:undefined;
+    const p=hand&&palmOf(hand,aspect,t);
+    const distanceTo=(a:Palm,b:Palm)=>Math.hypot(a.x-b.x,(a.y-b.y)*aspect);
+    if(!hand || !p || p.score<.70 || p.x<.09 || p.x>.91 || p.y>.79 ||
+       hand.landmarks[0].y<=hand.landmarks[9].y ||
+       palmPose(hand,aspect)!=='OPEN_PALM' || (extractFeatures(hand,undefined,aspect)?.pinch??0)<.62 ||
+       (returning && (p.side!==returning.side || Math.abs(Math.log(p.size/returning.size))>.5 ||
+         distanceTo(p,returning)>Math.min(.30,Math.max(.09,returning.size*4))))){
+      this.reset();return;
+    }
+    if(!this.start || !this.last || p.side!==this.last.side || t<=this.last.t || t-this.last.t>210 ||
+       distanceTo(p,this.start)>Math.max(.012,p.size*.46) || Math.abs(Math.log(p.size/this.start.size))>.28){
+      this.reset();this.start=p;
+    }
+    this.last=p;
+    this.count++;
+    const dwell=returning?350:850;
+    this.progress=Math.min(1,(t-this.start.t)/dwell);
+    if(this.progress===1 && this.count>=(returning?4:6)){this.reset();return p;}
   }
-  return folded>=3?'FIST':open>=3?'OPEN_PALM':'';
 }
 
 export class HandCyclePairing {

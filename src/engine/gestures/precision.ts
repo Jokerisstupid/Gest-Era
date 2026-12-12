@@ -25,7 +25,42 @@ export function stabilizePointer(x:number,y:number,t:number,fx:FilterState|undef
 // For tiny hands require agreement from both the image and the depth
 // estimate before relaxing desktop contact. Never override calibration.
 export function distantContact(hand:Hand,aspect:number,palm:number,ratio:number){
-  if(palm>=.075 || ratio>=.44 || !hand.worldLandmarks)return false;
+  if((palm>=.075 && palm*(hand.sourceWidth??960)>=65) || ratio>=.46 || !hand.worldLandmarks)return false;
   const a=hand.landmarks[4],b=hand.landmarks[8];
-  return Math.hypot(a.x-b.x,(a.y-b.y)*aspect)<palm*.26;
+  return Math.hypot(a.x-b.x,(a.y-b.y)*aspect)<palm*.36;
+}
+
+export interface ContactAnchor {x:number;y:number;cx:number;cy:number;t:number}
+
+// During contact, measure translation from five stable palm joints and
+// flexion from the thumb/index midpoint. Suppress only *relative* noise,
+// so moving the whole hand does not add another frame of pen lag.
+export function contactAnchor(hand:Hand,point:{x:number;y:number},aspect:number,palm:number,
+  t:number,previous:ContactAnchor|undefined,preset:Smoothness):ContactAnchor {
+  let cx=0,cy=0;
+  for(const id of [0,5,9,13,17]){
+    cx+=hand.landmarks[id].x/5;cy+=hand.landmarks[id].y/5;
+  }
+  const current={...point,cx,cy,t};
+  if(!previous || t<=previous.t || t-previous.t>210)return current;
+  const predictedX=previous.x+cx-previous.cx,predictedY=previous.y+cy-previous.cy;
+  const dx=point.x-predictedX,dy=point.y-predictedY;
+  const residual=Math.hypot(dx,dy*aspect);
+  const pixels=palm*(hand.sourceWidth??960);
+  const band=palm*(pixels<55?.10:.068)*(preset==='fast'?.7:preset==='precise'?1.25:1);
+  const movement=Math.max(0,Math.min(1,(residual-band)/Math.max(.0001,band*2)));
+  const gain=1-Math.exp(-(t-previous.t)*(.004+movement*.038));
+  return {x:predictedX+dx*gain,y:predictedY+dy*gain,cx,cy,t};
+}
+
+// Only relax default contact when both image distance and the independent
+// world landmark estimate are close. A measured personal profile wins.
+export function contactLimits(hand:Hand,aspect:number,palm:number,ratio:number,
+  limits:{enter:number;exit:number;lead:number}){
+  if(!hand.worldLandmarks || palm<=0)return limits;
+  const a=hand.landmarks[4],b=hand.landmarks[8];
+  const projected=Math.hypot(a.x-b.x,(a.y-b.y)*aspect)/palm;
+  if(distantContact(hand,aspect,palm,ratio))return {...limits,enter:Math.max(limits.enter,.46)};
+  if(projected<.30 && ratio<.40)return {...limits,enter:Math.max(limits.enter,.40)};
+  return limits;
 }

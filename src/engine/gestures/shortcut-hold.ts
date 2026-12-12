@@ -43,7 +43,8 @@ export function pageSwipeStep(previous:PageSwipe|undefined,hand:Hand,t:number,as
     const origin=previous.origin;
     const returned=origin && Math.hypot(x-origin.x,y-origin.y)<.035;
     // A deliberate pause at either end arms the reverse sweep. A quick return stays latched.
-    if(t-rest.t<(returned?230:850))return {state:{samples:[{x,y,t}],rest,origin,fired:true}};
+    const atEnd=pages && (pages.index===0 || pages.index===pages.count-1);
+    if(t-rest.t<(returned?230:atEnd?420:850))return {state:{samples:[{x,y,t}],rest,origin,fired:true}};
     return {state:{samples:[{x,y,t}],fired:false}};
   }
   const samples=(previous?.samples??[]).filter(p=>t-p.t<=650);

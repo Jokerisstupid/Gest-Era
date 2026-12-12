@@ -5,7 +5,7 @@ self.onmessage=async({data})=>{
     try{
       importScripts('/mediapipe/vision_bundle.js');
       const sdk=globalThis.Vision??globalThis.vision??globalThis;
-      const vision=await sdk.FilesetResolver.forVisionTasks(data.wasm),options={runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:.55,minHandPresenceConfidence:.55,minTrackingConfidence:.55};
+      const vision=await sdk.FilesetResolver.forVisionTasks(data.wasm),options={runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:.46,minHandPresenceConfidence:.48,minTrackingConfidence:.50};
       let delegate='GPU';try{tracker=await sdk.HandLandmarker.createFromOptions(vision,{...options,canvas:new OffscreenCanvas(1,1),baseOptions:{modelAssetPath:data.model,delegate:'GPU'}});}catch{delegate='CPU';tracker=await sdk.HandLandmarker.createFromOptions(vision,{...options,canvas:new OffscreenCanvas(1,1),baseOptions:{modelAssetPath:data.model,delegate:'CPU'}});}
       self.postMessage({type:'ready',delegate});
     }catch(error){self.postMessage({type:'error',message:error instanceof Error?error.message:'Worker setup failed'});}return;

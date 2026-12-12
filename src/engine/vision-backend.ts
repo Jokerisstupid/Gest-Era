@@ -19,7 +19,7 @@ async function workerBackend(model:string):Promise<VisionBackend>{
 }
 export async function createVisionBackend(model:string, preferCompatible=false):Promise<VisionBackend>{
   if(!preferCompatible && typeof Worker!=='undefined'&&typeof OffscreenCanvas!=='undefined'&&typeof createImageBitmap==='function')try{return await workerBackend(model);}catch{/* Compatible main-thread fallback remains available. */}
-  const {FilesetResolver,HandLandmarker}=await import('@mediapipe/tasks-vision'),vision=await FilesetResolver.forVisionTasks('/mediapipe/wasm'),options={runningMode:'VIDEO' as const,numHands:2,minHandDetectionConfidence:.55,minHandPresenceConfidence:.55,minTrackingConfidence:.55,};let tracker:HandLandmarker|undefined,delegate='GPU';
+  const {FilesetResolver,HandLandmarker}=await import('@mediapipe/tasks-vision'),vision=await FilesetResolver.forVisionTasks('/mediapipe/wasm'),options={runningMode:'VIDEO' as const,numHands:2,minHandDetectionConfidence:.46,minHandPresenceConfidence:.48,minTrackingConfidence:.50,};let tracker:HandLandmarker|undefined,delegate='GPU';
   if(!preferCompatible){
     try {tracker=await HandLandmarker.createFromOptions(vision,{...options,canvas:document.createElement('canvas'),baseOptions:{modelAssetPath:model,delegate:'GPU'}});}
     catch {delegate='CPU';}

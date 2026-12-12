@@ -638,3 +638,142 @@ it('adapts to a sustained distance change only at rest, never mid-stroke or duri
   for(let i=0;i<10;i++)assert.equal(adjustment.observe(far,near,.56,2000+i*70,true),undefined);
   assert.equal(adjustment.observe(far,near,.56,2700,true),near);
 });
+
+import { SteadyPalm } from '../src/engine/gestures/hand-shortcuts';
+import { MotionSearch, motionHeight, motionWidth } from '../src/engine/camera-search';
+import { contactAnchor, contactLimits } from '../src/engine/gestures/precision';
+
+describe('presenter continuity at low frame rates',()=>{
+  it('accepts one still raised palm but rejects motion, a pinch or multiple candidates',()=>{
+    const hold=new SteadyPalm();
+    for(let t=0;t<900;t+=100)assert.equal(hold.observe([syntheticHand()],1,t),undefined);
+    const palm=hold.observe([syntheticHand()],1,900);
+    assert.ok(palm);
+    for(let i=0;i<24;i++){
+      const hand=syntheticHand('open',undefined,.15*Math.sin(i));
+      assert.equal(hold.observe([hand],1,1000+i*70),undefined);
+    }
+    for(let i=0;i<20;i++)assert.equal(hold.observe([syntheticHand('pinch',.1)],1,3000+i*80),undefined);
+    for(let i=0;i<20;i++)assert.equal(hold.observe([syntheticHand(),syntheticHand()],1,5000+i*80),undefined);
+    for(let i=0;i<20;i++)assert.equal(hold.observe([syntheticHand('open',undefined,0,'Left')],1,7000+i*80,palm),undefined);
+  });
+  it('rejoins an isolated open hand after a one-second dropout without adopting a closed hand',()=>{
+    const owner=new PresenterHands(),hand=syntheticHand();
+    owner.pair('draw',hand,1,0);
+    for(let t=100;t<=1000;t+=100)assert.equal(owner.follow([],1,t).draw,undefined);
+    assert.ok(owner.paired);
+    for(let t=1100;t<=1400;t+=100)assert.equal(owner.follow([syntheticHand('pinch',.13)],1,t).draw,undefined);
+    assert.equal(owner.follow([hand],1,1500).draw,undefined);
+    assert.equal(owner.follow([hand],1,1600).draw,undefined);
+    assert.equal(owner.follow([hand],1,1700).draw,hand);
+    owner.follow([],1,4500);
+    assert.equal(owner.paired,false);
+  });
+  it('skips an isolated duplicate observation and requires selection on sustained overlap',()=>{
+    const owner=new PresenterHands(),hand=syntheticHand(),echo=syntheticHand('open',undefined,.01);
+    owner.pair('draw',hand,1,0);
+    for(let t=80;t<=320;t+=80)assert.equal(owner.follow([hand],1,t).draw,hand);
+    assert.equal(owner.follow([hand,echo],1,400).draw,undefined);
+    assert.equal(owner.follow([hand],1,480).draw,hand);
+    for(let t=560;t<=960;t+=80)owner.follow([hand],1,t);
+    assert.equal(owner.follow([hand,echo],1,1040).draw,undefined);
+    assert.equal(owner.follow([hand,echo],1,1120).draw,undefined);
+    assert.equal(owner.paired,false);
+  });
+  it('does not turn a single wrong-side palm or a distant bystander into a recovery',()=>{
+    for(const hand of [syntheticHand('open',undefined,.02,'Left'),syntheticHand('open',undefined,.32)]){
+      const owner=new PresenterHands();
+      owner.pair('draw',syntheticHand(),1,0);
+      for(let t=1050;t<3000;t+=85)assert.equal(owner.follow([hand],1,t).draw,undefined);
+    }
+  });
+  it('can rearm for a deliberate reverse on a two-page board without triggering the bounce',()=>{
+    let state=initialEngineState(),index=1;
+    const directions:number[]=[];
+    const offsets=[0,-.06,-.14,-.17,-.15,-.14,-.14,-.14,-.14,-.14,-.14,-.14,-.14,-.08,0,.04];
+    for(const [i,offset] of offsets.entries()){
+      const r=step({t:i*85,hands:[syntheticHand('open',undefined,offset)],pairedRoles:true},state,
+        {...settings,mirror:false},{shortcuts:{locked:false,waitingForPalm:false,editing:false,thumbPages:true,pages:{count:2,index}}});
+      for(const e of r.events)if(e.type==='page'){directions.push(e.direction);index+=e.direction;}
+      state=r.state;
+    }
+    assert.deepEqual(directions,[-1,1]);
+  });
+});
+
+describe('local camera motion and contact measurements',()=>{
+  it('prioritizes a moving corner in upright camera space and leaves full-frame passes free',()=>{
+    const frame=new Uint8ClampedArray(motionWidth*motionHeight*4).fill(60);
+    const moved=frame.slice();
+    for(let y=1;y<=5;y++)for(let x=39;x<=43;x++)moved.fill(180,(y*motionWidth+x)*4,(y*motionWidth+x+1)*4);
+    for(const flip of [false,true]){
+      const search=new MotionSearch();
+      search.observe(frame,0,flip);search.observe(moved,120,flip);
+      const crop=search.focus(140,5);
+      assert.ok(crop && crop.x>.5 && (flip?crop.y>.5:crop.y<.15));
+      assert.equal(search.focus(180,6),undefined);
+      assert.equal(search.focus(700,9),undefined);
+    }
+  });
+  it('ignores room-wide exposure changes, camera motion and isolated hot pixels',()=>{
+    const search=new MotionSearch();
+    const rgba=new Uint8ClampedArray(motionWidth*motionHeight*4).fill(100);
+    search.observe(rgba,0,false);rgba.fill(205);search.observe(rgba,100,false);
+    assert.equal(search.focus(100,5),undefined);
+    rgba.fill(0,0,4);search.observe(rgba,200,false);
+    assert.equal(search.focus(200,5),undefined);
+    rgba.fill(0,0,rgba.length/2);search.observe(rgba,300,false);
+    assert.equal(search.focus(300,5),undefined);
+  });
+  it('filters contact jitter without slowing whole-hand travel at 12 fps',()=>{
+    const hand=syntheticHand('pinch',.12);
+    const a=contactAnchor(hand,{x:.4,y:.4},1,.06,0,undefined,'balanced');
+    const jitter=contactAnchor(hand,{x:.404,y:.4},1,.06,83,a,'balanced');
+    assert.ok(jitter.x<.402);
+    const move=contactAnchor(syntheticHand('pinch',.12,.08),{x:.48,y:.4},1,.06,83,a,'balanced');
+    assert.ok(Math.abs(move.x-.48)<.0001);
+  });
+  it('requires both close projected tips and depth for relaxed default thresholds',()=>{
+    const hand=syntheticHand('pinch',.03),base={enter:.3,exit:.5,lead:.6};
+    assert.equal(contactLimits(hand,1,.05,.4,base).enter,.3);
+    hand.worldLandmarks=hand.landmarks;
+    assert.equal(contactLimits(hand,1,.05,.4,base).enter,.46);
+    assert.equal(contactLimits(hand,1,.05,.52,base).enter,.3);
+    hand.landmarks[4].x+=.06;
+    assert.equal(contactLimits(hand,1,.05,.4,base).enter,.3);
+  });
+});
+
+describe('writing on a sheet with a paired hand',()=>{
+  const paper={left:.1,top:.1,right:.9,bottom:.9};
+  it('lets a steady index write, lifts on open palm and leaves pinch as the default',()=>{
+    for(const indexPen of [false,true]){
+      let state=initialEngineState();
+      const events:EngineEvent[]=[];
+      for(const [i,pose] of (['open','point','point','point','point','open'] as const).entries()){
+        const r=step({t:i*80,hands:[syntheticHand(pose)],pairedRoles:true,paper,indexPen},state,settings);
+        events.push(...r.events);state=r.state;
+      }
+      assert.deepEqual(events.map(e=>e.type),indexPen?['begin','point','end']:[]);
+    }
+  });
+  it('does not drag a toolbar point onto paper as ink',()=>{
+    let state=initialEngineState();
+    for(let i=0;i<9;i++){
+      const r=step({t:i*80,hands:[syntheticHand('point')],pairedRoles:true,paper,indexPen:true},
+        state,settings,{overUI:i===0});
+      assert.equal(r.events.length,0);state=r.state;
+    }
+  });
+  it('bridges a short blank gutter excursion but always releases on the toolbar',()=>{
+    let state=initialEngineState();
+    const events:string[]=[];
+    for(let i=0;i<7;i++){
+      const r=step({t:i*80,hands:[syntheticHand('pinch',i?.15:.9)],pairedRoles:true,paper},state,settings,
+        {allowInk:i!==3,overUI:i===5});
+      if(i===3)assert.equal(r.events.length,0);
+      events.push(...r.events.map(e=>e.type));state=r.state;
+    }
+    assert.deepEqual(events,['begin','point','end']);
+  });
+});
